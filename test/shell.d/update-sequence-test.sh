@@ -29,6 +29,7 @@ steps=(
   omarchy-update-aur-pkgs
   omarchy-update-mise
   omarchy-update-orphan-pkgs
+  omarchy-refresh-applications
   omarchy-update-analyze-logs
   omarchy-done
   omarchy-shell
@@ -94,6 +95,7 @@ expected_steps() {
     ${2-omarchy-restart-shell} \
     omarchy-migrate \
     omarchy-update-orphan-pkgs \
+    omarchy-refresh-applications \
     omarchy-update-analyze-logs \
     omarchy-done \
     omarchy-shell \
@@ -168,7 +170,7 @@ pass "an update restarts the shell before migrating only when migrations are pen
 if FAILING_STEP=omarchy-update-system-pkgs run_update -y; then
   fail "an update whose packages did not upgrade passes for a whole one"
 fi
-for step in omarchy-migrate omarchy-restart-shell omarchy-hook omarchy-update-aur-pkgs omarchy-update-restart; do
+for step in omarchy-migrate omarchy-restart-shell omarchy-refresh-applications omarchy-hook omarchy-update-aur-pkgs omarchy-update-restart; do
   if grep -q "^$step " "$test_tmp/steps"; then
     fail "a blocked package upgrade still runs $step"
   fi
