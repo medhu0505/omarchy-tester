@@ -6,7 +6,7 @@
 
 set -e
 
-migration_marker="${XDG_STATE_HOME:-$HOME/.local/state}/omarchy/migrations/1795602376.sh"
+migration_marker="${OMARCHY_MIGRATION_STATE:-$HOME/.local/state/omarchy/migrations}/1795602376.sh"
 
 if [[ ${1:-} == "--dismiss" ]]; then
   mkdir -p "$(dirname "$migration_marker")"

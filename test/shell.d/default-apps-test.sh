@@ -524,9 +524,17 @@ cat >"$mock_bin/omarchy-launch-browser" <<'SH'
 #!/bin/bash
 exit 0
 SH
-chmod +x "$mock_bin/omarchy-notification-wait" "$mock_bin/omarchy-dock" "$mock_bin/omarchy-launch-browser"
+cat >"$mock_bin/pkill" <<'SH'
+#!/bin/bash
+exit 1
+SH
+cat >"$mock_bin/pgrep" <<'SH'
+#!/bin/bash
+exit 1
+SH
+chmod +x "$mock_bin/omarchy-notification-wait" "$mock_bin/omarchy-dock" "$mock_bin/omarchy-launch-browser" "$mock_bin/pkill" "$mock_bin/pgrep"
 
-chrome_migration_marker="$test_home/.local/state/omarchy/migrations/1795602376.sh"
+chrome_migration_marker="${OMARCHY_MIGRATION_STATE:-$test_home/.local/state/omarchy/migrations}/1795602376.sh"
 rm -f "$chrome_migration_marker"
 : >"$notification_log"
 
