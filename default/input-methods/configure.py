@@ -120,7 +120,7 @@ def defaults(config_home, fresh=False):
           ],
         }
         is_stock = False
-        if section in stock_lists:
+        if fresh and section in existing and section in stock_lists:
           is_stock = any(key_list(existing[section]) == key_list(expected) for expected in stock_lists[section])
         if fresh and section in existing and (is_stock or (not existing[section] and section in {"Hotkey/ActivateKeys", "Hotkey/DeactivateKeys"})):
           original = re.sub(r"(?ms)^\[" + re.escape(section) + r"\]\s*\n.*?(?=^\[|\Z)", "", original)
