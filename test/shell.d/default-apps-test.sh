@@ -511,3 +511,51 @@ printf 'custom.desktop\n' >"$test_home/.config/hyprland-xdg-terminals.list"
   fail "default terminal invokes xdg-terminal-exec when a desktop-specific list exists"
 rm -f "$test_home/.config/hyprland-xdg-terminals.list"
 pass "default terminal fast path answers standard configs and falls back cleanly"
+
+cat >"$mock_bin/omarchy-notification-wait" <<'SH'
+#!/bin/bash
+exit 0
+SH
+cat >"$mock_bin/omarchy-dock" <<'SH'
+#!/bin/bash
+exit 0
+SH
+cat >"$mock_bin/omarchy-launch-browser" <<'SH'
+#!/bin/bash
+exit 0
+SH
+chmod +x "$mock_bin/omarchy-notification-wait" "$mock_bin/omarchy-dock" "$mock_bin/omarchy-launch-browser"
+
+chrome_migration_marker="$test_home/.local/state/omarchy/migrations/1795602376.sh"
+rm -f "$chrome_migration_marker"
+: >"$notification_log"
+
+omarchy-default-browser-switch-to-chrome --offer
+mapfile -d '' -t notif_args <"$notification_log"
+[[ " ${notif_args[*]} " == *" --dismiss "* ]] || fail "Chrome switch offer wires --dismiss to dismiss action"
+[[ ! -f $chrome_migration_marker ]] || fail "Chrome switch offer does not touch migration marker on its own"
+
+omarchy-default-browser-switch-to-chrome --dismiss
+[[ -f $chrome_migration_marker ]] || fail "Chrome switch dismissal touches migration marker"
+
+: >"$terminal_log"
+omarchy-default-browser-switch-to-chrome </dev/null
+mapfile -d '' -t terminal_args <"$terminal_log"
+[[ ${terminal_args[*]} == "omarchy-default-browser-switch-to-chrome --terminal" ]] ||
+  fail "Chrome switch without terminal opens presentation terminal with --terminal"
+
+: >"$notification_log"
+mkdir -p "$(dirname "$chrome_migration_marker")"
+touch "$chrome_migration_marker"
+rm -f "$installed_dir/google-chrome-stable"
+if OMARCHY_TEST_INSTALL_FAIL=true omarchy-default-browser-switch-to-chrome --terminal >/dev/null 2>&1; then
+  fail "failed Chrome switch returns an error"
+fi
+[[ ! -f $chrome_migration_marker ]] || fail "failed Chrome switch removes migration marker so it can be retried"
+mapfile -d '' -t failed_notif_args <"$notification_log"
+[[ " ${failed_notif_args[*]} " == *" --sticky "* ]] || fail "failed Chrome switch restores sticky offer notification"
+
+omarchy-default-browser-switch-to-chrome --terminal >/dev/null 2>&1
+[[ -f $chrome_migration_marker ]] || fail "successful Chrome switch leaves migration marker in place"
+[[ $(omarchy-default-browser) == "chrome" ]] || fail "successful Chrome switch sets Chrome as default"
+pass "Chrome switch offer allows retrying on install failure"
