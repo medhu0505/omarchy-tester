@@ -534,7 +534,8 @@ exit 1
 SH
 chmod +x "$mock_bin/omarchy-notification-wait" "$mock_bin/omarchy-dock" "$mock_bin/omarchy-launch-browser" "$mock_bin/pkill" "$mock_bin/pgrep"
 
-chrome_migration_marker="${OMARCHY_MIGRATION_STATE:-$test_home/.local/state/omarchy/migrations}/1795602376.sh"
+export OMARCHY_MIGRATION_STATE="$test_home/.local/state/omarchy/migrations"
+chrome_migration_marker="$OMARCHY_MIGRATION_STATE/1795602376.sh"
 rm -f "$chrome_migration_marker"
 : >"$notification_log"
 
