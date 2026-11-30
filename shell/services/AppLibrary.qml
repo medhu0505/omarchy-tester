@@ -92,7 +92,9 @@ Item {
       var value = String(name || "")
       if (value.length === 0) return ""
       if (value.indexOf("file://") === 0 || value.indexOf("image://") === 0) return value
-      if (value.charAt(0) === "/") return Util.fileUrl(value)
+      // omarchy-icons-recolor draws an icon given as a file path in the theme's
+      // colors under a name of its own when the icon set has none.
+      if (value.charAt(0) === "/") return indexedUrl("path-" + Qt.md5(value)) || Util.fileUrl(value)
       // Prefer the context-limited app/device index. An unconstrained themed
       // lookup can resolve an app name such as "zoom" to an action icon instead.
       var found = indexedUrl(value)
@@ -432,11 +434,51 @@ Item {
       root.refreshDesktopEntries()
       iconIndexDebounce.restart()
       root.appsChanged()
+      root.recolorIfAppsChanged()
+    }
+  }
+
+  // An app the icon set has no drawing for gets its own icon recolored in the
+  // theme's colors (omarchy-icons-recolor). Theme switches recolor through
+  // omarchy-theme-set-icons; this covers an app installed or removed between
+  // them, once per change to the apps or their icons, a moment after a burst
+  // of changes settles.
+  property string recolorSignature: ""
+  property bool recolorQueued: false
+
+  function recolorIfAppsChanged() {
+    var apps = DesktopEntries.applications.values
+    var parts = []
+    for (var i = 0; i < apps.length; i++) parts.push(apps[i].id + "\t" + apps[i].icon)
+    var signature = parts.sort().join("\n")
+    if (signature === root.recolorSignature) return
+    root.recolorSignature = signature
+    recolorDebounce.restart()
+  }
+
+  Timer {
+    id: recolorDebounce
+    interval: 2000
+    onTriggered: {
+      if (recolor.running) root.recolorQueued = true
+      else recolor.running = true
+    }
+  }
+
+  Process {
+    id: recolor
+    command: [root.omarchyPath + "/bin/omarchy-icons-recolor"]
+    onExited: {
+      if (root.recolorQueued) {
+        root.recolorQueued = false
+        running = true
+      }
     }
   }
 
   Component.onCompleted: {
     desktopEntryScan.running = true
     iconIndexScan.running = true
+    root.recolorIfAppsChanged()
   }
 }
