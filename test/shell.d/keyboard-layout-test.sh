@@ -26,6 +26,10 @@ assertEqual(model.showIndicator('EN', false, true), true, 'Latin with another in
 assertEqual(model.showIndicator('EN', true, false), true, 'multiple keyboard layouts stay available')
 assertEqual(model.showIndicator('FR', true, false), true, 'French and English layouts stay available')
 assertEqual(model.inputTooltip({ methods: ['keyboard-fr'] }, 'French', true), 'French · Super + I', 'multiple layouts advertise their switching shortcut')
+assertEqual(model.announcedLayout('English (US)', 'Hebrew', true), 'Hebrew', 'a switch announces the layout it moved to')
+assertEqual(model.announcedLayout('', 'English (US)', true), '', 'the first reading stays quiet')
+assertEqual(model.announcedLayout('English (US)', 'English (US)', true), '', 'a switch that left the label alone stays quiet')
+assertEqual(model.announcedLayout('English (US)', 'Hebrew', false), '', 'a reading with no switch behind it stays quiet')
 
 // Trimmed from xkbcli list, keeping the format of every section it prints,
 // including the options nested under an option group: those quote their
@@ -194,5 +198,44 @@ assertEqual(model.eventKeyboardName(rawEvent('asus-wireless-radio-control,Englis
   const several = widgetState('us,dk')
   assert(needs(several.layoutsRead, several.multipleLayouts, false), 'a first reading of several layouts needs the table')
   assert(!needs(false, true, true), 'nothing is needed before the first reading')
+
+  // A switch that lands while another query is in flight, as when it overlaps a
+  // device refresh: that query can read the new layout first, and the switch's
+  // own reading still has to announce it.
+  const refresh = new Function('root', widget.match(/function refresh\(\) \{([\s\S]*?)\n  \}/)[1]
+    .replace(/\b(queryProc|refreshPending|queryAnnounces|queryFrom|switchedFrom|layoutSwitched)\b/g, 'root.$1'))
+  const rawEvent = new Function('root', 'KeyboardLayoutModel', 'Hyprland', 'event',
+    widget.match(/function onRawEvent\(event\) \{([\s\S]*?)\n    \}/)[1])
+  const seatOn = keymap => JSON.stringify({ keyboards: [{ name: 'at-translated-set-2-keyboard', layout: 'us,il,fr', active_keymap: keymap, active_layout_index: 0 }] })
+  const overlapped = () => {
+    const w = { typedKeyboardName: '', multipleLayouts: true, layoutFull: '', queryProc: { running: false }, shown: [] }
+    w.typedKeyboards = keyboards => keyboards.filter(k => model.isTypedKeyboard(k.name))
+    w.selectKeyboard = typed => model.selectKeyboard(typed, w.typedKeyboardName)
+    w.showLayoutOsd = layout => w.shown.push(layout)
+    w.refresh = () => refresh(w)
+    w.land = keymap => {
+      reading(w, model, seatOn(keymap))
+      w.queryProc.running = false
+      if (w.refreshPending) w.refresh()
+    }
+    w.switchTo = keymap => rawEvent(w, model, {}, { name: 'activelayout', data: 'at-translated-set-2-keyboard,' + keymap })
+    w.refresh()
+    w.land('English (US)')
+    return w
+  }
+
+  const refreshed = overlapped()
+  refreshed.refresh()
+  refreshed.switchTo('Hebrew')
+  refreshed.land('Hebrew')
+  refreshed.land('Hebrew')
+  assertEqual(refreshed.shown.join(), 'Hebrew', 'a switch overlapping an earlier query still announces its layout')
+
+  const twice = overlapped()
+  twice.switchTo('Hebrew')
+  twice.switchTo('French')
+  twice.land('French')
+  twice.land('French')
+  assertEqual(twice.shown.join(), 'French', 'a reading that caught two switches announces once')
 }
 JS
