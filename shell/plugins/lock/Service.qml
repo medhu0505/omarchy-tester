@@ -44,8 +44,10 @@ Item {
   // The backoff the armed retry was set to; a wake shortens the timer to the
   // remaining wait, so the input guard reads the tier from here instead.
   property int fingerprintRetryBackoffMs: 0
-  // Outputs the lock last saw, so only a display arriving counts as a wake.
   property int knownScreenCount: 0
+  // A return after the first DPMS blank gets one retry, but a monitor that
+  // drops its link again must not drive another blank/return cycle.
+  property int blanksSinceWake: 0
   property bool previewVisible: false
   property string enteredPassword: ""
   property string pendingPassword: ""
@@ -229,6 +231,7 @@ Item {
     }
 
     resetAuthenticationState()
+    blanksSinceWake = 0
     lockRequested = true
     armBlankTimer()
     logEvent("lock-requested")
@@ -264,6 +267,7 @@ Item {
   }
 
   function runWake() {
+    blanksSinceWake = 0
     if (!wakeProcess.running) wakeProcess.running = true
     if (lockRequested) armBlankTimer()
     resumeFingerprint()
@@ -359,7 +363,10 @@ Item {
 
   function runBlank() {
     pauseFingerprint()
-    if (!blankProcess.running) blankProcess.running = true
+    if (!blankProcess.running) {
+      blanksSinceWake = Math.min(blanksSinceWake + 1, 2)
+      blankProcess.running = true
+    }
   }
 
   function submitPassword(value) {
@@ -744,6 +751,7 @@ Item {
         root.fingerprintSleptWhilePaused = true
         // A panel blanked before the sleep stays dark through the resume, and
         // opening the lid is no input that would light it.
+        root.blanksSinceWake = 0
         if (!wakeProcess.running) wakeProcess.running = true
         root.resumeFingerprint()
         root.armBlankTimer(idleBlankTimer.resumeMs)
@@ -875,7 +883,8 @@ Item {
     timeout: idleBlankTimer.idleMs / 1000
     respectInhibitors: false
     onIsIdleChanged: {
-      if (isIdle && root.lockRequested && !root.authenticatingPassword && !idleBlankTimer.running) root.runBlank()
+      if (!isIdle) root.blanksSinceWake = 0
+      else if (root.lockRequested && !root.authenticatingPassword && !idleBlankTimer.running && root.blanksSinceWake === 0) root.runBlank()
     }
   }
 
@@ -917,8 +926,13 @@ Item {
     function onScreensChanged() {
       var screens = root.realScreenCount()
       if (screens > root.knownScreenCount) {
-        root.resumeFingerprint()
-        if (root.lockRequested) root.armBlankTimer()
+        if (root.lockRequested && root.blanksSinceWake > 0) {
+          if (root.blanksSinceWake > 1) root.logEvent("screen-returned-after-reblank: skipping-blank")
+          else if (!idleBlankTimer.running) root.armBlankTimer()
+        } else {
+          root.resumeFingerprint()
+          if (root.lockRequested) root.armBlankTimer()
+        }
       }
       root.knownScreenCount = screens
       root.requestSessionLock()
