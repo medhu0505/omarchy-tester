@@ -65,6 +65,10 @@ Panel {
       // A tuning's output is a playback stream too, but it is the processing
       // itself rather than an application, so it does not belong in the list.
       if (String(n.name || "").indexOf("omarchy_speaker_tuning") === 0) continue
+      // An audio group's forwarding stream only carries the app's own stream,
+      // which is listed already. Matched on the name WirePlumber gives it, since
+      // node properties stay empty until the tracker below binds the node.
+      if (String(n.name || "").indexOf("stream.audio_group:") === 0) continue
       if (platformHides(n)) continue
       list.push(n)
     }
@@ -145,7 +149,13 @@ Panel {
   // Re-resolve whenever the selected output changes, and when nodes or links
   // come and go: a tuning being applied or removed underneath us, or a DSP sink
   // rerouted to another output, shows up as exactly that.
-  onSinkChanged: resolveVolumeSink()
+  onSinkChanged: {
+    resolveVolumeSink()
+    volumeThrottleTimer.stop()
+    root.volumeSetQueued = false
+    root.pendingOutputVolume = -1
+    root.pendingVolumeSink = ""
+  }
   onNodesChanged: volumeSinkResolveTimer.restart()
 
   Connections {
@@ -184,6 +194,17 @@ Panel {
     watchChanges: true
     printErrors: false
     onFileChanged: volumeSinkResolveTimer.restart()
+  }
+
+  property int pendingOutputVolume: -1
+  property string pendingVolumeSink: ""
+  property bool volumeSetQueued: false
+
+  onVolumeSinkNameChanged: {
+    volumeThrottleTimer.stop()
+    root.volumeSetQueued = false
+    root.pendingOutputVolume = -1
+    root.pendingVolumeSink = ""
   }
 
   readonly property real outputVolume: volumeSink && volumeSink.audio ? volumeSink.audio.volume : 0
@@ -243,6 +264,7 @@ Panel {
   function sectionVisible(section) {
     if (section === "output") return true
     if (section === "input") return displayAudioSources.length > 0 || !!source
+    if (section === "system") return systemSoundsKnown
     if (section === "streams") return displayAudioStreams.length > 0
     return false
   }
@@ -250,6 +272,7 @@ Panel {
   function sectionHasSlider(section) {
     if (section === "output") return true
     if (section === "input") return !!source
+    if (section === "system") return true  // a lone slider row, nothing to pick under it
     return false  // stream rows carry their own sliders inline; not a section-level slider
   }
 
@@ -259,6 +282,7 @@ Panel {
     var list = []
     if (sectionVisible("output")) list.push("output")
     if (sectionVisible("input")) list.push("input")
+    if (sectionVisible("system")) list.push("system")
     if (sectionVisible("streams")) list.push("streams")
     return list
   }
@@ -323,11 +347,16 @@ Panel {
   // moving the global slider would surprise the user.
   function adjustVolume(delta) {
     if (focusSection === "output" && selectedIndex === -1) {
-      setOutputVolume(outputVolume + delta)
+      var base = root.pendingOutputVolume >= 0 ? root.pendingOutputVolume / 100.0 : root.outputVolume
+      setOutputVolume(base + delta)
       return
     }
     if (focusSection === "input" && selectedIndex === -1) {
       setInputVolume(inputVolume + delta)
+      return
+    }
+    if (focusSection === "system") {
+      setSystemSoundsVolume(systemSoundsVolume + delta)
       return
     }
     if (focusSection === "streams" && selectedIndex >= 0 && selectedIndex < displayAudioStreams.length) {
@@ -351,6 +380,7 @@ Panel {
       if (src) setDefaultSource(src)
       return
     }
+    if (focusSection === "system") { toggleSystemSoundsMute(); return }
     if (focusSection === "streams" && selectedIndex >= 0) {
       var st = nodeFor(displayAudioStreams[selectedIndex])
       if (st && st.audio) st.audio.muted = !st.audio.muted
@@ -359,6 +389,7 @@ Panel {
 
   onOpenedChanged: {
     if (opened) {
+      refreshSystemSounds()
       refreshDisplayAudioModels()
       focusSection = "output"
       selectedIndex = -1  // first keyboard cursor reveal starts on the output slider
@@ -366,6 +397,9 @@ Panel {
       Qt.callLater(resetScroll)
     } else {
       clearDisplayAudioModels()
+      // The sample belongs to the open panel; the level is still saved.
+      systemSoundsPreviewTimer.stop()
+      systemSoundsPreviewDue = false
     }
   }
 
@@ -468,11 +502,7 @@ Panel {
     if (!sink || !sink.audio) return ""
     if (isHeadphones(sink)) return "󰋋"
     if (outputMuted) return ""
-    var v = volume === undefined ? outputVolume : volume
-    if (v >= 0.67) return ""
-    if (v >= 0.34) return ""
-    if (v > 0) return ""
-    return ""
+    return Model.speakerVolumeGlyph(volume === undefined ? outputVolume : volume)
   }
 
   function inputIcon() {
@@ -486,10 +516,51 @@ Panel {
     return Model.outputVolumeName(volume, muted, Commons.I18n.t)
   }
 
+  function currentTargetSinkName() {
+    return root.volumeSinkName || (root.volumeSink ? root.volumeSink.name : "")
+  }
+
+  function clearPendingVolumeIfIdle() {
+    if (!root.volumeSetQueued && !setVolumeProc.running && !volumeThrottleTimer.running) {
+      root.pendingOutputVolume = -1
+      root.pendingVolumeSink = ""
+    }
+  }
+
+  function dispatchPendingVolume() {
+    if (!root.volumeSetQueued || setVolumeProc.running) return
+    var targetSink = root.pendingVolumeSink
+    var currentSink = root.currentTargetSinkName()
+    if (targetSink && currentSink && targetSink !== currentSink) {
+      root.volumeSetQueued = false
+      root.pendingOutputVolume = -1
+      root.pendingVolumeSink = ""
+      return
+    }
+
+    root.volumeSetQueued = false
+    var args = ["omarchy-audio-output-volume", "--no-osd", "--preserve-mute"]
+    if (targetSink) {
+      args.push("--sink", targetSink)
+    }
+    args.push(root.pendingOutputVolume + "%")
+    setVolumeProc.command = args
+    setVolumeProc.running = true
+  }
+
   function setOutputVolume(v) {
     if (!volumeSink || !volumeSink.audio) return outputVolume
     var volume = Math.max(0, Math.min(1, v))
     volumeSink.audio.volume = volume
+    root.pendingOutputVolume = Math.round(volume * 100)
+    root.pendingVolumeSink = root.currentTargetSinkName()
+    root.volumeSetQueued = true
+    if (!setVolumeProc.running && !volumeThrottleTimer.running) {
+      root.dispatchPendingVolume()
+      volumeThrottleTimer.start()
+    } else if (!volumeThrottleTimer.running) {
+      volumeThrottleTimer.start()
+    }
     return volume
   }
 
@@ -508,6 +579,61 @@ Panel {
     }
     if (!source || !source.audio) return
     source.audio.volume = Math.max(0, Math.min(1, v))
+  }
+
+  // System sounds have no node to hold their level between one beep and the
+  // next, so it lives in WirePlumber's route-settings metadata (Model.js). It is
+  // read when the panel opens and written through pw-metadata, one write at a
+  // time with only the latest value kept, so a slider drag cannot land out of
+  // order.
+  property bool systemSoundsKnown: false
+  property real systemSoundsVolume: 1
+  property bool systemSoundsMuted: false
+  property var systemSoundsChannels: ["FL", "FR"]
+  property var pendingSystemSounds: null
+  // A level change is heard once it settles: a sample plays after the last
+  // change, once the new level is saved, so it plays at that level.
+  property bool systemSoundsPreviewDue: false
+
+  function refreshSystemSounds() {
+    if (systemSoundsReader.running || systemSoundsWriter.running || pendingSystemSounds !== null) return
+    systemSoundsReader.running = true
+  }
+
+  function setSystemSoundsVolume(v) {
+    if (!systemSoundsKnown) return
+    systemSoundsVolume = Math.max(0, Math.min(1, v))
+    // A sample still due from an earlier pause would play before this change
+    // settles, and the restarted timer would play a second one.
+    systemSoundsPreviewDue = false
+    queueSystemSounds()
+    systemSoundsPreviewTimer.restart()
+  }
+
+  function toggleSystemSoundsMute() {
+    if (!systemSoundsKnown) return
+    systemSoundsMuted = !systemSoundsMuted
+    queueSystemSounds()
+  }
+
+  function queueSystemSounds() {
+    pendingSystemSounds = Model.systemSoundsValue(systemSoundsVolume, systemSoundsMuted, systemSoundsChannels)
+    flushSystemSounds()
+  }
+
+  function flushSystemSounds() {
+    if (systemSoundsReader.running || systemSoundsWriter.running) return
+    if (pendingSystemSounds !== null) {
+      systemSoundsWriter.command = ["pw-metadata", "-n", "route-settings", "0", Model.systemSoundsKey, pendingSystemSounds, "Spa:String:JSON"]
+      pendingSystemSounds = null
+      systemSoundsWriter.running = true
+      return
+    }
+    if (!systemSoundsPreviewDue) return
+    systemSoundsPreviewDue = false
+    // Tagged like every other system sound, so the level just saved applies.
+    if (!systemSoundsMuted)
+      Quickshell.execDetached(["pw-play", "--media-role", "Notification", Model.systemSoundsSample])
   }
 
   function toggleOutputMute() {
@@ -631,6 +757,10 @@ Panel {
     return Model.streamLabel(node, mprisPlayers, audioStreams, Commons.I18n.t)
   }
 
+  function streamDetail(node) {
+    return Model.streamDetail(node, streamLabel(node))
+  }
+
   function streamRepresentsPlayer(node, player) {
     return Model.streamRepresentsPlayer(node, player, mprisPlayers, audioStreams)
   }
@@ -683,6 +813,71 @@ Panel {
     }
   }
 
+  Process {
+    id: setVolumeProc
+    stdout: StdioCollector { waitForEnd: true }
+    onRunningChanged: {
+      if (running) return
+      if (root.volumeSetQueued && !volumeThrottleTimer.running) {
+        root.dispatchPendingVolume()
+        volumeThrottleTimer.start()
+      } else {
+        root.clearPendingVolumeIfIdle()
+      }
+    }
+  }
+
+  Timer {
+    id: volumeThrottleTimer
+    interval: 100
+    repeat: false
+    onTriggered: {
+      if (root.volumeSetQueued) {
+        if (!setVolumeProc.running) {
+          root.dispatchPendingVolume()
+        }
+      }
+      root.clearPendingVolumeIfIdle()
+    }
+  }
+
+  Process {
+    id: systemSoundsReader
+    command: ["pw-metadata", "-n", "route-settings", "0", Model.systemSoundsKey]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        // A change made while the read ran is newer than what it read.
+        if (root.pendingSystemSounds !== null) return
+        var state = Model.parseSystemSounds(text)
+        root.systemSoundsKnown = !!state
+        if (!state) return
+        root.systemSoundsVolume = state.volume
+        root.systemSoundsMuted = state.muted
+        root.systemSoundsChannels = state.channels
+      }
+    }
+    // Deferred: the process still reports running while it signals exit, so a
+    // flush from here would find it busy and leave the queued value unsaved.
+    onExited: Qt.callLater(root.flushSystemSounds)
+  }
+
+  // Restarted by every level change, so a drag, held key or scroll plays one
+  // sample when it pauses or ends rather than one per step.
+  Timer {
+    id: systemSoundsPreviewTimer
+    interval: 250
+    onTriggered: {
+      root.systemSoundsPreviewDue = true
+      root.flushSystemSounds()
+    }
+  }
+
+  Process {
+    id: systemSoundsWriter
+    onExited: Qt.callLater(root.flushSystemSounds)
+  }
+
   Timer {
     interval: 5000
     running: root.opened
@@ -728,7 +923,9 @@ Panel {
       var wheel = Util.wheelSteps(root.wheelAccumulator, delta)
       root.wheelAccumulator = wheel.remainder
       if (wheel.steps === 0) return
-      var volume = root.setOutputVolume(root.outputVolume + wheel.steps * 0.05)
+      var base = root.pendingOutputVolume >= 0 ? root.pendingOutputVolume / 100.0 : root.outputVolume
+      var next = Math.max(0, Math.min(1, base + wheel.steps * 0.05))
+      var volume = root.setOutputVolume(next)
       root.showVolumeOsd(volume)
     }
   }
@@ -741,7 +938,7 @@ Panel {
     open: root.opened
     focusTarget: panel.loadedContent
     contentWidth: panel.fittedContentWidth(Style.space(380))
-    contentHeight: panel.fittedContentHeight(panel.loadedContentHeight, Style.space(560))
+    contentHeight: panel.fittedContentHeight(panel.loadedContentHeight, Style.space(680))
 
     content: PanelKeyCatcher {
       id: keyCatcher
@@ -767,6 +964,8 @@ Panel {
             if (s && s.audio) s.audio.muted = !s.audio.muted
           } else if (root.focusSection === "input") {
             root.toggleInputMute()
+          } else if (root.focusSection === "system") {
+            root.toggleSystemSoundsMute()
           } else {
             root.toggleOutputMute()
           }
@@ -927,6 +1126,13 @@ Panel {
                 enabled: !!root.sink
 
                 onMoved: function(v) { root.setOutputVolume(v) }
+                onReleased: function(v) {
+                  if (root.volumeSetQueued && !setVolumeProc.running) {
+                    volumeThrottleTimer.stop()
+                    root.dispatchPendingVolume()
+                  }
+                  root.clearPendingVolumeIfIdle()
+                }
                 onRightClicked: root.toggleOutputMute()
               }
 
@@ -1068,21 +1274,115 @@ Panel {
             }
           }
 
-          // ---- Per-app streams ----
+          // ---- System sounds and per-app streams ----
           PanelSeparator {
-            visible: root.displayAudioStreams.length > 0
+            visible: root.systemSoundsKnown || root.displayAudioStreams.length > 0
             foreground: root.bar.foreground
           }
 
           Column {
             width: parent.width
             spacing: Style.space(10)
-            visible: root.displayAudioStreams.length > 0
+            visible: root.systemSoundsKnown || root.displayAudioStreams.length > 0
 
             PanelSectionHeader {
               text: Commons.I18n.t("audio.sources")
               foreground: root.bar.foreground
               fontFamily: root.bar.fontFamily
+            }
+
+            // Laid out like a stream row, since that is what it controls: every
+            // notification and alert sound, at the level the next one plays at.
+            CursorSurface {
+              id: systemSoundsRow
+              visible: root.systemSoundsKnown
+              width: parent.width
+              hasCursor: root.cursorActive && root.focusSection === "system"
+              onHasCursorChanged: if (hasCursor) root.ensureCursorVisible(systemSoundsRow)
+              foreground: root.bar.foreground
+              fill: root.hoverFill
+              implicitHeight: systemSoundsColumn.implicitHeight + Style.spacing.xl
+
+              Column {
+                id: systemSoundsColumn
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                anchors.leftMargin: Style.space(6)
+                anchors.rightMargin: Style.space(6)
+                spacing: Style.space(2)
+
+                Row {
+                  width: parent.width
+                  spacing: Style.space(8)
+
+                  Text {
+                    id: systemSoundsIcon
+                    textFormat: Text.PlainText
+                    text: root.systemSoundsMuted ? "󰂛" : "󰂚"
+                    color: root.bar.foreground
+                    font.family: root.bar.fontFamily
+                    font.pixelSize: Style.font.title
+                    width: Style.space(22)
+                    horizontalAlignment: Text.AlignHCenter
+                    anchors.verticalCenter: parent.verticalCenter
+                    opacity: root.systemSoundsMuted ? 0.5 : 1.0
+
+                    MouseArea {
+                      anchors.fill: parent
+                      cursorShape: Qt.PointingHandCursor
+                      onClicked: root.toggleSystemSoundsMute()
+                    }
+                  }
+
+                  Text {
+                    textFormat: Text.PlainText
+                    text: Commons.I18n.t("audio.systemSounds")
+                    color: root.bar.foreground
+                    font.family: root.bar.fontFamily
+                    font.pixelSize: Style.font.body
+                    elide: Text.ElideRight
+                    width: parent.width - systemSoundsIcon.width - systemSoundsPct.width - Style.space(16)
+                    anchors.verticalCenter: parent.verticalCenter
+                  }
+
+                  Text {
+                    id: systemSoundsPct
+                    textFormat: Text.PlainText
+                    text: Commons.I18n.formatNumber(Math.round((systemSoundsSlider.dragging ? systemSoundsSlider.liveValue : root.systemSoundsVolume) * 100)) + "%"
+                    color: Qt.darker(root.bar.foreground, 1.5)
+                    font.family: root.bar.fontFamily
+                    font.pixelSize: Style.font.caption
+                    font.bold: true
+                    width: Style.space(36)
+                    horizontalAlignment: Text.AlignRight
+                    anchors.verticalCenter: parent.verticalCenter
+                    opacity: root.systemSoundsMuted ? 0.5 : 1.0
+                  }
+                }
+
+                PanelSlider {
+                  id: systemSoundsSlider
+                  bar: root.bar
+                  width: parent.width
+                  minimum: 0
+                  maximum: 1
+                  step: 0.05
+                  value: root.systemSoundsVolume
+                  opacity: root.systemSoundsMuted ? 0.5 : 1.0
+
+                  onMoved: function(v) { root.setSystemSoundsVolume(v) }
+                  onRightClicked: root.toggleSystemSoundsMute()
+                }
+              }
+
+              HoverHandler {
+                onHoveredChanged: if (hovered) {
+                  root.cursorActive = true
+                  root.focusSection = "system"
+                  root.selectedIndex = -1
+                }
+              }
             }
 
             Repeater {
@@ -1284,16 +1584,35 @@ Panel {
           }
         }
 
-        Text {
-          textFormat: Text.PlainText
-          text: root.streamLabel(streamRow.node)
-          color: root.bar.foreground
-          font.family: root.bar.fontFamily
-          font.pixelSize: Style.font.body
-          font.bold: streamRow.isActive
-          elide: Text.ElideRight
+        // The name keeps its room. The tab or track title, dimmed, takes what is left.
+        Row {
           width: parent.width - streamMuteIcon.width - streamPct.width - Style.space(16)
           anchors.verticalCenter: parent.verticalCenter
+          spacing: Style.space(6)
+
+          Text {
+            id: streamName
+            textFormat: Text.PlainText
+            text: root.streamLabel(streamRow.node)
+            color: root.bar.foreground
+            font.family: root.bar.fontFamily
+            font.pixelSize: Style.font.body
+            font.bold: streamRow.isActive
+            elide: Text.ElideRight
+            width: Math.min(implicitWidth, parent.width)
+          }
+
+          Text {
+            readonly property string detail: root.streamDetail(streamRow.node)
+            textFormat: Text.PlainText
+            text: "· " + detail
+            color: Qt.darker(root.bar.foreground, 1.5)
+            font.family: root.bar.fontFamily
+            font.pixelSize: Style.font.body
+            elide: Text.ElideRight
+            width: parent.width - streamName.width - parent.spacing
+            visible: detail !== "" && width > Style.space(24)
+          }
         }
 
         Text {
