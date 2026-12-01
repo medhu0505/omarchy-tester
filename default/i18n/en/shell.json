@@ -725,5 +725,18 @@
   "camera.title": "Camera",
   "camera.tooltipActive": "Camera active — click to tune image",
   "camera.warmth": "Warmth",
+  "gamepad.charging": "Charging",
+  "gamepad.connectedCount": {
+    "one": "%1 controller connected",
+    "other": "%1 controllers connected"
+  },
+  "gamepad.launchBigPicture": "Open Steam Big Picture",
+  "gamepad.lowBattery": "Low battery",
+  "gamepad.title": "Controllers",
+  "gamepad.tooltip": "%1 · %2%",
+  "gamepad.tooltipSimple": "%1",
+  "gamepad.transportBluetooth": "Bluetooth",
+  "gamepad.transportOther": "Connected",
+  "gamepad.transportUsb": "USB",
   "wifiqr.showPassword": "Show password"
 }

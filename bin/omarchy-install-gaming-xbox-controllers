@@ -9,8 +9,11 @@ set -e
 
 echo "Installing Xbox controller Bluetooth support..."
 
-# Install xpadneo to ensure controllers work out of the box
-omarchy-pkg-add xpadneo-dkms
+# Install xpadneo to ensure controllers work out of the box, plus omarchy-gamepad
+# for controller idle inhibition, Guide button launching, and bar status.
+omarchy-pkg-add xpadneo-dkms omarchy-gamepad
+systemctl --user daemon-reload 2>/dev/null || true
+systemctl --user enable --now omarchy-gamepad.service 2>/dev/null || true
 
 # Prevent xpad/xpadneo driver conflict
 echo blacklist xpad | sudo tee /etc/modprobe.d/blacklist-xpad.conf >/dev/null
