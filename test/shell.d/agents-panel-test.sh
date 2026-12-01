@@ -69,15 +69,15 @@ assertDeepEqual(
     { label: 'Opus 5 (1M context) Weekly', title: 'Opus 5 (1M context) Weekly', percent: 0.42, resetsAt: '' }
   ] }),
   [
-    { title: 'Session', percent: 0.78, resetAt: '' },
-    { title: 'Opus 5 (1M context) Weekly', percent: 0.42, resetAt: '' }
+    { title: 'Session', percent: 0.78, resetAt: '', spanMs: 5 * 3600 * 1000 },
+    { title: 'Opus 5 (1M context) Weekly', percent: 0.42, resetAt: '', spanMs: 7 * 24 * 3600 * 1000 }
   ],
   'agents panel titles a limit off the collector when it states one'
 )
 
 assertDeepEqual(
   limitWindows({ limits: [{ label: 'Weekly (7-day)', percent: 0.12, resetsAt: '' }] }),
-  [{ title: 'Weekly', percent: 0.12, resetAt: '' }],
+  [{ title: 'Weekly', percent: 0.12, resetAt: '', spanMs: 7 * 24 * 3600 * 1000 }],
   'agents panel still reads a window out of a label that carries no title'
 )
 
@@ -85,7 +85,7 @@ const resetAt = new Date(panelRoot.nowMs + 1000).toISOString()
 const measured = { limits: [{ label: 'Session (5-hour)', percent: 0.78, resetsAt: resetAt }] }
 assertEqual(limitWindows(measured)[0].percent, 0.78, 'usage remains until the reset time')
 panelRoot.nowMs += 1000
-assertDeepEqual(limitWindows(measured), [{ title: 'Session', percent: 0, resetAt: '' }], 'usage resets at the deadline while the panel stays open')
+assertDeepEqual(limitWindows(measured), [{ title: 'Session', percent: 0, resetAt: '', spanMs: 5 * 3600 * 1000 }], 'usage resets at the deadline while the panel stays open')
 assertEqual(measured.limits[0].percent, 0.78, 'display reset leaves the measured record intact')
 
 // A model's weekly allowance rides under the Weekly row; one whose window has
@@ -98,12 +98,33 @@ assertDeepEqual(
     { label: 'Opus Monthly', title: 'Opus Monthly', percent: 0.5, resetsAt: '' }
   ] }),
   [
-    { title: 'Session', percent: 0.94, resetAt: '', scoped: [] },
-    { title: 'Weekly', percent: 0.25, resetAt: 'w', scoped: [{ title: 'Fable', percent: 0.09, resetAt: 'w' }] },
-    { title: 'Opus Monthly', percent: 0.5, resetAt: '', scoped: [] }
+    { title: 'Session', percent: 0.94, resetAt: '', spanMs: 5 * 3600 * 1000, scoped: [] },
+    { title: 'Weekly', percent: 0.25, resetAt: 'w', spanMs: 7 * 24 * 3600 * 1000, scoped: [{ title: 'Fable', percent: 0.09, resetAt: 'w' }] },
+    { title: 'Opus Monthly', percent: 0.5, resetAt: '', spanMs: 30 * 24 * 3600 * 1000, scoped: [] }
   ],
   'agents panel shows a model-scoped window under the window it runs on'
 )
+
+// One hour into a five-hour window. 20% used is even (φ 1). 40% is ahead
+// (φ 2): this pace spends the allowance before reset. 5% is behind (φ 0.25).
+const span = 5 * 3600 * 1000
+const left = 4 * 3600 * 1000
+const even = paceOf(0.2, span, left)
+assertEqual(even.band, 'even', 'an even burn is not marked ahead or behind')
+assert(Math.abs(even.expected - 0.2) < 1e-9, 'the mark sits at the share of the window elapsed')
+assert(Math.abs(even.coefficient - 1) < 1e-9, 'even pace projects to the whole allowance at reset')
+const ahead = paceOf(0.4, span, left)
+assertEqual(ahead.band, 'ahead', 'using more than the elapsed share of the window is ahead')
+assert(Math.abs(ahead.coefficient - 2) < 1e-9, 'twice the even burn projects to twice the allowance')
+const behind = paceOf(0.05, span, left)
+assertEqual(behind.band, 'behind', 'using less than the elapsed share of the window is behind')
+assertEqual(paceOf(0.4, 0, left), null, 'a window of unknown length has no pace')
+assertEqual(paceOf(0.4, span, 0), null, 'a window with no time left has no pace')
+assertEqual(paceOf(-1, span, left), null, 'an unknown percentage has no pace')
+assertEqual(paceSpanMs({ label: 'Session (5-hour)', title: 'Monthly' }), 5 * 3600 * 1000,
+  'a duration in the label beats a monthly title')
+assertEqual(paceSpanMs({ label: '5h window', title: 'Weekly' }), 5 * 3600 * 1000,
+  'an abbreviated duration beats a weekly title')
 JS
 
 # The saved order keeps agents where they were put, including ones hidden now.
@@ -563,6 +584,8 @@ const calls = []
 const deferred = []
 const updateState = {
   pendingUpdateKind: '',
+  updateWatchdog: { stop() { calls.push('watchdog.stop') } },
+  updateKill: { stop() { calls.push('kill.stop') } },
   rescanAgents() { calls.push('rescan') },
   reloadRecords() { calls.push('reload') },
   scheduleLimitsRetry() { calls.push('retry') },
@@ -572,17 +595,81 @@ const updateState = {
 }
 const finishUpdate = new Function('with (this) { ' + finishUpdateSrc + '\nreturn finishUpdate }').call(updateState)
 finishUpdate()
-assertDeepEqual(calls, ['rescan', 'reload'], 'finishUpdate rescans and reloads records before deferred hooks')
+assertDeepEqual(calls, ['watchdog.stop', 'kill.stop', 'rescan', 'reload'], 'finishUpdate rescans and reloads records before deferred hooks')
 assertEqual(deferred.length, 1, 'finishUpdate defers retry and sync scheduling until reloads land')
 deferred.shift()()
-assertDeepEqual(calls, ['rescan', 'reload', 'retry', 'sync'], 'updatedAt-only update still schedules sync and re-arms limits retry')
+assertDeepEqual(calls, ['watchdog.stop', 'kill.stop', 'rescan', 'reload', 'retry', 'sync'], 'updatedAt-only update still schedules sync and re-arms limits retry')
 
 calls.length = 0
 updateState.pendingUpdateKind = 'force'
 finishUpdate()
 deferred.shift()()
-assertDeepEqual(calls, ['rescan', 'reload', 'run:force', 'retry', 'sync'], 'finishUpdate dispatches queued pendingUpdateKind')
+assertDeepEqual(calls, ['watchdog.stop', 'kill.stop', 'rescan', 'reload', 'run:force', 'retry', 'sync'], 'finishUpdate dispatches queued pendingUpdateKind')
 assertEqual(updateState.pendingUpdateKind, '', 'finishUpdate clears pendingUpdateKind')
+
+// A usage update that outlives its own deadline is stopped with SIGTERM, then
+// SIGKILL if it is still running when the kill timer fires.
+const mainFnSrc = name => mainSourceForUpdate.match(new RegExp('function ' + name + '\\([^]*?\\n  \\}'))[0]
+const watchdogState = running => {
+  const events = []
+  const timer = name => ({
+    restart() { events.push(name + '.restart') },
+    stop() { events.push(name + '.stop') }
+  })
+  const state = {
+    events,
+    pendingUpdateKind: '',
+    updateStuckAfterSec: 480,
+    updateProcess: { running, command: [], signal(n) { events.push('signal:' + n) } },
+    updateWatchdog: timer('watchdog'),
+    updateKill: timer('kill'),
+    console: { warn(...args) { events.push('warn:' + args.join(' ')) } },
+    updateCommand(kind) { return ['omarchy-agent-usage-update', kind] }
+  }
+  state.root = state
+  const fns = new Function(
+    'with (this) { ' +
+    ['runUpdate', 'stopStuckUpdate', 'killStuckUpdate'].map(mainFnSrc).join('\n') +
+    '\nreturn { runUpdate, stopStuckUpdate, killStuckUpdate } }'
+  ).call(state)
+  return Object.assign(state, fns)
+}
+
+let ws = watchdogState(false)
+ws.runUpdate('normal')
+assertDeepEqual(
+  { running: ws.updateProcess.running, events: ws.events },
+  { running: true, events: ['watchdog.restart'] },
+  'runUpdate arms the watchdog when it starts an update'
+)
+
+ws = watchdogState(true)
+ws.runUpdate('force')
+assertDeepEqual(
+  { pendingUpdateKind: ws.pendingUpdateKind, events: ws.events },
+  { pendingUpdateKind: 'force', events: [] },
+  'runUpdate leaves the watchdog alone while an update runs'
+)
+
+ws = watchdogState(true)
+ws.stopStuckUpdate()
+assertDeepEqual(
+  ws.events,
+  ['warn:agents usage update still running after 480s, stopping it', 'signal:15', 'kill.restart'],
+  'stopStuckUpdate warns, sends SIGTERM and arms the kill timer'
+)
+
+ws = watchdogState(false)
+ws.stopStuckUpdate()
+assertDeepEqual(ws.events, [], 'stopStuckUpdate does nothing once the update has exited')
+
+ws = watchdogState(true)
+ws.killStuckUpdate()
+assertDeepEqual(ws.events, ['signal:9'], 'killStuckUpdate sends SIGKILL to an update that outlived SIGTERM')
+
+ws = watchdogState(false)
+ws.killStuckUpdate()
+assertDeepEqual(ws.events, [], 'killStuckUpdate does nothing once the update has exited')
 
 // China installs filter the add picker to mainland-accessible providers while
 // keeping global installs unchanged and preserving sign-in metadata for all.
@@ -655,4 +742,157 @@ for (const [text, expected] of [['   ', ['focusKeys']], [' Personal ', ['focusKe
   assertDeepEqual(renameEvents, expected, 'finishRename(true) with ' + JSON.stringify(text) + ' restores focus and saves only trimmed changes')
 }
 assertEqual(secB.renamedTo, 'Side', 'saving a changed rename updates renamedTo')
+
+// resetKeys must not arm a deferred focus timer while the panel is closed, and
+// must cancel any pending focus timer before restarting or closing.
+const resetKeysSrc = ['focusFirstChoice', 'resetKeys']
+  .map(n => source.match(new RegExp('  function ' + n + '\\([^]*?\\n  \\}'))[0])
+  .join('\n') + '\nreturn { focusFirstChoice, resetKeys }'
+const keyCalls = []
+const timerEvents = []
+const keyState = {
+  opened: false, picking: true, cursorActive: true, pointerActive: true, keyRow: 3, keyColumn: 2,
+  addGroup(kind) { return kind === 'subscription' ? [{ providerId: 'claude' }] : [] },
+  pointAt(kind, id) { keyCalls.push([kind, id]) },
+  focusChoiceTimer: {
+    running: false,
+    stop() { this.running = false; timerEvents.push('stop') },
+    restart() { this.running = true; timerEvents.push('restart') }
+  }
+}
+keyState.root = keyState
+Object.assign(keyState, new Function('with (this) { ' + resetKeysSrc + ' }').call(keyState))
+
+keyState.resetKeys()
+assert(!keyState.cursorActive && !keyState.pointerActive && keyState.keyRow === 0 && keyState.keyColumn === 0,
+  'resetKeys clears cursor state while closed')
+assertEqual(keyState.focusChoiceTimer.running, false, 'resetKeys skips deferred focus while the panel is closed')
+
+timerEvents.length = 0
+keyState.opened = true
+keyState.resetKeys()
+assertDeepEqual(timerEvents, ['stop', 'restart'], 'resetKeys arms focusChoiceTimer while open and picking')
+keyState.focusFirstChoice()
+assertDeepEqual(keyCalls, [['choice', 'claude']], 'focusFirstChoice points the cursor at the first available choice')
+
+keyCalls.length = 0
+keyState.opened = false
+keyState.focusFirstChoice()
+assertDeepEqual(keyCalls, [], 'focusFirstChoice skips pointing if the panel closed before the timer fired')
+JS
+
+require_quickshell "agents panel teardown fixture"
+run_qml_fixture agents-panel-teardown "tearing down the agents panel completes cleanly" Ui Commons
+if grep -qE 'QQmlVMEMetaObject: Internal error|exception occurred during delayed function evaluation' "$QML_FIXTURE_LOG"; then
+  sed -n '1,220p' "$QML_FIXTURE_LOG" >&2
+  fail "tearing down the agents panel leaves no delayed QML exception"
+fi
+pass "tearing down the agents panel leaves no delayed QML exception"
+
+# Synced aggregation drops stale previous-day today* counters from offline
+# machines while keeping their recentDays and lifetime totals intact.
+run_node_test <<'JS'
+const fs = require('fs')
+const source = fs.readFileSync(root + '/shell/plugins/agents/Main.qml', 'utf8')
+const safeDeviceIdSrc = source.match(/function safeDeviceId\([^]*?\n  \}/)[0]
+const start = source.indexOf('function numberValue')
+const end = source.indexOf('function providerSnapshot')
+assert(start > 0 && end > start, 'agents Main.qml exposes its sync aggregation helpers')
+const RealDate = Date
+const fixedNow = new RealDate(2026, 10, 28, 12, 0, 0)
+class FixedDate extends RealDate {
+  constructor(...args) {
+    super(...(args.length === 0 ? [fixedNow.getTime()] : args))
+  }
+  static now() { return fixedNow.getTime() }
+}
+const agg = new Function(
+  'Quickshell', 'root', 'Date',
+  safeDeviceIdSrc + '\n' + source.slice(start, end) + '\nreturn { recentDateStrings, aggregateSnapshots }'
+)({ env: () => '' }, { detectedHostname: '' }, FixedDate)
+
+const dates = agg.recentDateStrings()
+const today = dates[dates.length - 1]
+const yesterday = dates[dates.length - 2]
+const [yYear, yMonth, yDay] = yesterday.split('-').map(Number)
+const yesterdayIso = new RealDate(yYear, yMonth - 1, yDay, 12, 0, 0).toISOString()
+const todayIso = fixedNow.toISOString()
+const bucket = (inputTokens, outputTokens) => ({ inputTokens, outputTokens, cacheReadInputTokens: 0, cacheCreationInputTokens: 0 })
+
+const merged = agg.aggregateSnapshots([
+  {
+    deviceId: 'laptop', updatedAt: yesterdayIso,
+    providers: {
+      claude: {
+        providerName: 'Claude', scope: 'device',
+        todayPrompts: 40, todaySessions: 5, todayTotalTokens: 500000, todayTokensByModel: { opus: 500000 },
+        totalPrompts: 100, totalSessions: 12, activeDays: 3, activeDates: [yesterday],
+        recentDays: [{ date: yesterday, messageCount: 500000 }],
+        modelUsage: { opus: bucket(400000, 100000) }
+      },
+      fireworks: {
+        providerName: 'Fireworks', scope: 'account',
+        todayTotalTokens: 500000, todayTokensByModel: { deepseek: 500000 },
+        recentDays: [{ date: yesterday, messageCount: 500000 }],
+        modelUsage: { deepseek: bucket(500000, 0) }
+      }
+    }
+  },
+  {
+    deviceId: 'desktop', updatedAt: todayIso,
+    providers: {
+      claude: {
+        providerName: 'Claude', scope: 'device',
+        todayPrompts: 2, todaySessions: 1, todayTotalTokens: 1000, todayTokensByModel: { sonnet: 1000 },
+        totalPrompts: 50, totalSessions: 4, activeDays: 1, activeDates: [today],
+        recentDays: [{ date: yesterday, messageCount: 250 }, { date: today, messageCount: 1000 }],
+        modelUsage: { sonnet: bucket(800, 200) }
+      },
+      fireworks: {
+        providerName: 'Fireworks', scope: 'account',
+        todayTotalTokens: 0, todayTokensByModel: {},
+        recentDays: [{ date: yesterday, messageCount: 500000 }, { date: today, messageCount: 0 }],
+        modelUsage: { deepseek: bucket(500000, 0) }
+      }
+    }
+  }
+])
+
+const claude = merged.providers.claude
+assertEqual(claude.todayTotalTokens, 1000, 'device-scoped sync excludes stale previous-day todayTotalTokens')
+assertEqual(claude.todayPrompts, 2, 'device-scoped sync excludes stale previous-day todayPrompts')
+assertEqual(claude.todaySessions, 1, 'device-scoped sync excludes stale previous-day todaySessions')
+assertDeepEqual(claude.todayTokensByModel, { sonnet: 1000 }, 'device-scoped sync excludes stale previous-day todayTokensByModel')
+assertEqual(claude.totalPrompts, 150, 'device-scoped sync still sums lifetime totalPrompts across days')
+assertEqual(claude.totalSessions, 16, 'device-scoped sync still sums lifetime totalSessions across days')
+assertDeepEqual(Object.keys(claude.modelUsage).sort(), ['opus', 'sonnet'], 'device-scoped sync preserves lifetime modelUsage from previous-day snapshots')
+assertEqual(claude.recentDays.find(d => d.date === yesterday).messageCount, 500250, 'device-scoped sync keeps yesterday recentDays from offline machine')
+assertEqual(claude.recentDays.find(d => d.date === today).messageCount, 1000, 'device-scoped sync keeps today recentDays from active machine')
+
+const fireworks = merged.providers.fireworks
+assertEqual(fireworks.todayTotalTokens, 0, 'account-scoped sync excludes stale previous-day todayTotalTokens')
+assertDeepEqual(fireworks.todayTokensByModel, {}, 'account-scoped sync excludes stale previous-day todayTokensByModel')
+assertEqual(fireworks.recentDays.find(d => d.date === yesterday).messageCount, 500000, 'account-scoped sync keeps yesterday recentDays')
+
+// Empty recentDays falls back to snapshot.updatedAt; undated snapshots never
+// contribute stale today* counters, while lifetime totals still merge.
+const fallback = agg.aggregateSnapshots([
+  { deviceId: 'old-box', updatedAt: yesterdayIso, providers: { codex: { todayPrompts: 10, todaySessions: 2, todayTotalTokens: 9000, todayTokensByModel: { gpt: 9000 }, totalPrompts: 20, recentDays: [] } } },
+  { deviceId: 'new-box', updatedAt: todayIso, providers: { codex: { todayPrompts: 3, todaySessions: 1, todayTotalTokens: 400, todayTokensByModel: { gpt: 400 }, totalPrompts: 30, recentDays: [] } } },
+  { deviceId: 'undated-box', providers: { codex: { todayPrompts: 99, todaySessions: 9, todayTotalTokens: 99000, totalPrompts: 5, recentDays: [] } } }
+])
+assertEqual(fallback.providers.codex.todayPrompts, 3, 'empty recentDays falls back to updatedAt for todayPrompts')
+assertEqual(fallback.providers.codex.todaySessions, 1, 'empty recentDays falls back to updatedAt for todaySessions')
+assertEqual(fallback.providers.codex.todayTotalTokens, 400, 'empty recentDays falls back to updatedAt for todayTotalTokens')
+assertDeepEqual(fallback.providers.codex.todayTokensByModel, { gpt: 400 }, 'empty recentDays falls back to updatedAt for todayTokensByModel')
+assertEqual(fallback.providers.codex.totalPrompts, 55, 'empty recentDays fallback still merges lifetime totalPrompts')
+
+// A snapshot written after midnight still trusts a provider's own recentDays
+// date if that collector has not re-scanned today yet.
+const midnightLag = agg.aggregateSnapshots([
+  { deviceId: 'awake-box', updatedAt: todayIso, providers: { claude: { todayPrompts: 5, todaySessions: 1, todayTotalTokens: 7000, todayTokensByModel: { opus: 7000 }, recentDays: [{ date: yesterday, messageCount: 7000 }] } } }
+])
+assertEqual(midnightLag.providers.claude.todayTotalTokens, 0, 'recentDays ending yesterday overrides a post-midnight snapshot updatedAt')
+assertEqual(midnightLag.providers.claude.todayPrompts, 0, 'recentDays ending yesterday drops stale todayPrompts despite post-midnight updatedAt')
+assertEqual(midnightLag.providers.claude.recentDays.find(d => d.date === yesterday).messageCount, 7000, 'post-midnight snapshot still keeps yesterday recentDays')
 JS
