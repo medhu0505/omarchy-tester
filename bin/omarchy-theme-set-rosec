@@ -1,0 +1,309 @@
+#!/bin/bash
+
+# omarchy:summary=Sync the RoSec prompt theme with Omarchy
+# omarchy:hidden=true
+
+set -euo pipefail
+
+# Serialize theme reads and the generated RoSec write with the theme batch, so
+# a helper from the previous theme cannot overwrite the current palette.
+exec {theme_lock}>"${XDG_RUNTIME_DIR:-/tmp}/omarchy-theme-set.lock"
+flock "$theme_lock"
+
+colors_file="$HOME/.local/state/omarchy/current/theme/colors.toml"
+[[ -r $colors_file ]] || exit 0
+
+config_dir="${XDG_CONFIG_HOME:-$HOME/.config}/rosec"
+config_file="$config_dir/config.toml"
+theme_file="$config_dir/omarchy-theme.toml"
+mkdir -p "$config_dir"
+
+# Keep a dedicated include so RoSec's config editor and other user preferences
+# remain authoritative. The include list is top-level TOML and can be multiline.
+python - "$config_file" <<'PY'
+import os
+import re
+import sys
+import tempfile
+import tomllib
+from pathlib import Path
+
+path = Path(sys.argv[1]).resolve()
+text = path.read_text() if path.exists() else ""
+config = tomllib.loads(text)
+
+# A table in config.toml wins over included files. Remove an older inline theme
+# so the active Omarchy palette in the generated include is the only prompt
+# palette, while keeping the user's other prompt settings intact.
+prompt = config.get("prompt", {})
+if isinstance(prompt, dict) and "theme" in prompt:
+  lines = text.splitlines(keepends=True)
+  kept = []
+  in_prompt_theme = False
+  found_prompt_theme = False
+  for line in lines:
+    header = line.split("#", 1)[0].strip()
+    is_table = header.startswith("[") and header.endswith("]") and not header.startswith("[[")
+    is_prompt_theme = False
+    if is_table:
+      try:
+        parsed_header = tomllib.loads(header + "\n")
+      except tomllib.TOMLDecodeError:
+        parsed_header = {}
+      parsed_prompt = parsed_header.get("prompt", {})
+      is_prompt_theme = isinstance(parsed_prompt, dict) and isinstance(parsed_prompt.get("theme"), dict)
+    if is_prompt_theme:
+      in_prompt_theme = True
+      found_prompt_theme = True
+      continue
+    if in_prompt_theme and is_table:
+      in_prompt_theme = False
+    if not in_prompt_theme:
+      kept.append(line)
+  if not found_prompt_theme:
+    kept = []
+    in_prompt = False
+    in_root = True
+    for line in text.splitlines(keepends=True):
+      header = line.split("#", 1)[0].strip()
+      if header.startswith("["):
+        in_root = False
+        try:
+          parsed_header = tomllib.loads(header + "\n")
+        except tomllib.TOMLDecodeError:
+          parsed_header = {}
+        in_prompt = parsed_header == {"prompt": {}}
+      code = line.split("#", 1)[0]
+      assignment = re.match(r'''^[ \t]*(?:(?:prompt|"prompt"|'prompt')[ \t]*\.[ \t]*)?(?:theme|"theme"|'theme')(?:[ \t]*\.[ \t]*(?:[A-Za-z0-9_-]+|"[^"]+"|'[^']+'))?[ \t]*=''',
+                           code)
+      dotted_prompt = re.match(r'''^[ \t]*(?:prompt|"prompt"|'prompt')[ \t]*\.[ \t]*''', code)
+      if assignment and ((in_prompt and not dotted_prompt) or (in_root and dotted_prompt)):
+        continue
+      kept.append(line)
+    text = "".join(kept)
+    config = tomllib.loads(text)
+  text = "".join(kept)
+  config = tomllib.loads(text)
+
+includes = config.get("include", [])
+if not isinstance(includes, list) or not all(isinstance(item, str) for item in includes):
+  raise SystemExit("RoSec config include must be a list of strings")
+
+if "omarchy-theme.toml" not in includes:
+  include_opening = None
+  offset = 0
+  in_table = False
+  array_depth = 0
+  quote = None
+  escaped = False
+  for line in text.splitlines(keepends=True):
+    stripped = line.lstrip()
+    if not in_table and array_depth == 0 and quote is None and stripped.startswith("["):
+      in_table = True
+      offset += len(line)
+      continue
+    if not in_table and array_depth == 0 and quote is None:
+      match = re.match(r'''[ \t]*(?:include|"include"|'include')[ \t]*=''', line)
+      if match:
+        value_start = offset + match.end()
+        while value_start < len(text) and text[value_start] in " \t":
+          value_start += 1
+        if value_start < len(text) and text[value_start] == "[":
+          include_opening = value_start
+          break
+        raise SystemExit("RoSec config include must be an array")
+    index = 0
+    while index < len(line):
+      char = line[index]
+      if quote is not None:
+        if escaped:
+          escaped = False
+        elif quote in ('"""', "'''"):
+          if quote == '"""' and char == "\\":
+            escaped = True
+          elif line.startswith(quote, index):
+            quote = None
+            index += 3
+            continue
+        elif quote == '"':
+          if char == "\\":
+            escaped = True
+          elif char == '"':
+            quote = None
+        elif char == "'":
+          quote = None
+      elif char == "#":
+        break
+      elif char in ('"', "'"):
+        if line.startswith(char * 3, index):
+          quote = char * 3
+          index += 3
+          continue
+        quote = char
+      elif char == "[":
+        array_depth += 1
+      elif char == "]":
+        array_depth = max(0, array_depth - 1)
+      index += 1
+    offset += len(line)
+
+  if include_opening is not None:
+    text = text[:include_opening + 1] + '\n  "omarchy-theme.toml",' + text[include_opening + 1:]
+  elif "include" not in config:
+    text = 'include = ["omarchy-theme.toml"]\n' + text
+  else:
+    raise SystemExit("Could not locate the top-level RoSec include array")
+
+tomllib.loads(text)
+
+fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".config.toml.")
+try:
+  with os.fdopen(fd, "w") as stream:
+    stream.write(text)
+  os.chmod(tmp, 0o600)
+  os.replace(tmp, path)
+finally:
+  if os.path.exists(tmp):
+    os.unlink(tmp)
+PY
+
+colors=()
+while IFS=$'\t' read -r key value; do
+  colors+=("$key=$value")
+done < <(omarchy-theme-color --file "$colors_file" --all)
+
+font_family=$(omarchy font current)
+if [[ -n ${HYPRLAND_INSTANCE_SIGNATURE:-} ]]; then
+  hyprctl_instance=()
+else
+  hyprctl_instance=(--instance 0)
+fi
+
+corner_radius=0
+if rounding_json=$(hyprctl "${hyprctl_instance[@]}" -j getoption decoration:rounding 2>/dev/null) && corner_radius=$(jq -er '.int | numbers' <<<"$rounding_json" 2>/dev/null); then
+  if [[ ! $corner_radius =~ ^[0-9]+$ ]]; then
+    corner_radius=0
+  fi
+else
+  corner_radius=0
+fi
+if (( corner_radius > 64 )); then
+  corner_radius=64
+fi
+OMARCHY_ROSEC_FONT="$font_family" OMARCHY_ROSEC_CORNER_RADIUS="$corner_radius" python - "$theme_file" "${colors[@]}" <<'PY'
+import os
+import re
+import sys
+import tempfile
+import tomllib
+from pathlib import Path
+
+path = Path(sys.argv[1]).resolve()
+existing_text = path.read_text() if path.exists() else ""
+existing_config = tomllib.loads(existing_text)
+existing_prompt = existing_config.get("prompt", {})
+if isinstance(existing_prompt, dict) and "theme" in existing_prompt:
+  lines = existing_text.splitlines(keepends=True)
+  kept = []
+  in_prompt_theme = False
+  found_prompt_theme = False
+  for line in lines:
+    header = line.split("#", 1)[0].strip()
+    is_table = header.startswith("[") and header.endswith("]") and not header.startswith("[[")
+    if is_table:
+      try:
+        parsed_header = tomllib.loads(header + "\n")
+      except tomllib.TOMLDecodeError:
+        parsed_header = {}
+      parsed_prompt = parsed_header.get("prompt", {})
+      is_target = isinstance(parsed_prompt, dict) and isinstance(parsed_prompt.get("theme"), dict)
+      if in_prompt_theme:
+        in_prompt_theme = False
+      if is_target:
+        in_prompt_theme = True
+        found_prompt_theme = True
+        continue
+    if not in_prompt_theme:
+      kept.append(line)
+  if not found_prompt_theme:
+    kept = []
+    in_prompt = False
+    in_root = True
+    for line in existing_text.splitlines(keepends=True):
+      header = line.split("#", 1)[0].strip()
+      if header.startswith("["):
+        in_root = False
+        try:
+          parsed_header = tomllib.loads(header + "\n")
+        except tomllib.TOMLDecodeError:
+          parsed_header = {}
+        in_prompt = parsed_header == {"prompt": {}}
+      code = line.split("#", 1)[0]
+      assignment = re.match(r'''^[ \t]*(?:(?:prompt|"prompt"|'prompt')[ \t]*\.[ \t]*)?(?:theme|"theme"|'theme')(?:[ \t]*\.[ \t]*(?:[A-Za-z0-9_-]+|"[^"]+"|'[^']+'))?[ \t]*=''',
+                           code)
+      dotted_prompt = re.match(r'''^[ \t]*(?:prompt|"prompt"|'prompt')[ \t]*\.[ \t]*''', code)
+      if assignment and ((in_prompt and not dotted_prompt) or (in_root and dotted_prompt)):
+        continue
+      kept.append(line)
+    existing_text = "".join(kept)
+  existing_text = "".join(kept)
+
+colors = dict(item.split("=", 1) for item in sys.argv[2:])
+def color(name):
+  value = colors.get(name, "")
+  if re.fullmatch(r"0x[0-9A-Fa-f]{8}", value):
+    value = "#" + value[-6:]
+  elif re.fullmatch(r"#[0-9A-Fa-f]{8}", value):
+    value = value[:7]
+  else:
+    rgba = re.fullmatch(r"rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})(?:\s*,\s*(?:\d+(?:\.\d+)?))?\s*\)", value)
+    if rgba and all(int(channel) <= 255 for channel in rgba.groups()[:3]):
+      value = "#" + "".join(f"{int(channel):02x}" for channel in rgba.groups()[:3])
+  if not re.fullmatch(r"#[0-9A-Fa-f]{6}", value):
+    raise SystemExit(f"Omarchy theme does not provide a valid {name} color")
+  return value
+background = color("background")
+foreground = color("foreground")
+accent = color("accent")
+selection = color("selection")
+light_background = color("lighter_background")
+dark_background = color("dark_background")
+label = color("light_foreground")
+mode = colors.get("mode", "")
+if mode not in ("light", "dark"):
+  raise SystemExit("Omarchy theme does not provide a valid light or dark mode")
+input_background = light_background if mode == "light" else dark_background
+button_text = background if mode == "light" else dark_background
+selection_foreground = color("selection_foreground")
+values = {
+  "background": background,
+  "foreground": foreground,
+  "label_color": label,
+  "accent_color": accent,
+  "input_background": input_background,
+  "input_text": foreground,
+  "border_color": accent,
+  "font_family": os.environ.get("OMARCHY_ROSEC_FONT", "monospace"),
+  "font_size": 15,
+  "border_width": 2,
+  "window_radius": int(os.environ.get("OMARCHY_ROSEC_CORNER_RADIUS", "0")),
+  "control_radius": int(os.environ.get("OMARCHY_ROSEC_CORNER_RADIUS", "0")),
+  "confirm_background": accent,
+  "confirm_text": button_text,
+  "cancel_background": selection,
+  "cancel_text": selection_foreground,
+}
+import json
+text = existing_text.rstrip() + ("\n\n" if existing_text.strip() else "")
+text += "[prompt.theme]\n" + "".join(f'{key} = {json.dumps(value) if isinstance(value, str) else value}\n' for key, value in values.items())
+tomllib.loads(text)
+fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".omarchy-theme.")
+try:
+  with os.fdopen(fd, "w") as stream:
+    stream.write(text)
+  os.chmod(tmp, 0o600)
+  os.replace(tmp, path)
+finally:
+  if os.path.exists(tmp):
+    os.unlink(tmp)
+PY

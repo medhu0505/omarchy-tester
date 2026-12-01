@@ -15,9 +15,14 @@ cat >"$tmp/bin/fc-list" <<'SH'
 #!/bin/bash
 printf '%s\n' 'B&H <Mono> "Pro" / 1'\''s'
 SH
-for cmd in pkill omarchy-restart-shell pgrep omarchy-hook omarchy-notification-send; do
+for cmd in pkill omarchy-restart-shell pgrep omarchy-hook omarchy-notification-send \
+  omarchy-restart-hyprctl omarchy-theme-set-t3code; do
   printf '#!/bin/bash\nexit 0\n' >"$tmp/bin/$cmd"
 done
+cat >"$tmp/bin/omarchy-theme-set-rosec" <<'SH'
+#!/bin/bash
+echo sync >>"$TEST_ROSEC_SYNC_LOG"
+SH
 chmod +x "$tmp/bin/"*
 
 printf 'family = "Old"\nsize = 9\n' >"$tmp/dots/alacritty.toml"
@@ -30,7 +35,8 @@ ln -s "$tmp/dots/foot.ini" "$tmp/home/.config/foot/foot.ini"
 ln -s "$tmp/dots/shell.toml" "$tmp/home/.config/omarchy/shell.toml"
 
 font_name='B&H <Mono> "Pro" / 1'\''s'
-HOME="$tmp/home" PATH="$tmp/bin:$ROOT/bin:$PATH" "$ROOT/bin/omarchy-font-set" "$font_name"
+HOME="$tmp/home" TEST_ROSEC_SYNC_LOG="$tmp/rosec-sync.log" PATH="$tmp/bin:$ROOT/bin:$PATH" \
+  "$ROOT/bin/omarchy-font-set" "$font_name"
 
 [[ -L "$tmp/home/.config/alacritty/alacritty.toml" && -L "$tmp/home/.config/ghostty/config" && -L "$tmp/home/.config/foot/foot.ini" ]] ||
   fail "omarchy-font-set preserves symlinked terminal configs"
@@ -43,6 +49,93 @@ grep -Fxq 'font=B&H <Mono> "Pro" / 1'\''s:size=11' "$tmp/dots/foot.ini" ||
 grep -Fq '<string>B&amp;H &lt;Mono&gt; &quot;Pro&quot; / 1&apos;s</string>' "$tmp/home/.config/fontconfig/fonts.conf" ||
   fail "omarchy-font-set XML-escapes fontconfig family names" "$(<"$tmp/home/.config/fontconfig/fonts.conf")"
 pass "omarchy-font-set escapes special characters and preserves symlinked configs"
+[[ $(<"$tmp/rosec-sync.log") == "sync" ]] || fail "omarchy-font-set refreshes the RoSec prompt font"
+pass "omarchy-font-set refreshes the RoSec prompt font"
+
+# Changing the Hyprland corner mode must refresh RoSec's window and control
+# radii after Hyprland has reloaded them.
+: >"$tmp/rosec-sync.log"
+HOME="$tmp/home" XDG_STATE_HOME="$tmp/home/.local/state" OMARCHY_PATH="$ROOT" \
+  TEST_ROSEC_SYNC_LOG="$tmp/rosec-sync.log" PATH="$tmp/bin:$ROOT/bin:$PATH" \
+  "$ROOT/bin/omarchy-hyprland-corners" sharp
+[[ -f $tmp/home/.local/state/omarchy/toggles/hypr/corners-sharp.lua ]] ||
+  fail "omarchy-hyprland-corners saves the selected sharp mode"
+[[ $(<"$tmp/rosec-sync.log") == "sync" ]] ||
+  fail "omarchy-hyprland-corners refreshes RoSec after reloading Hyprland"
+pass "omarchy-hyprland-corners refreshes RoSec prompt radii"
+
+# RoSec's generated include must preserve comments and strings that contain a
+# closing bracket, including a last value with no trailing comma.
+mkdir -p "$tmp/home/.local/state/omarchy/current/theme" "$tmp/home/.config/rosec"
+cp "$ROOT/themes/tokyo-night/colors.toml" "$tmp/home/.local/state/omarchy/current/theme/colors.toml"
+cat >"$tmp/home/.config/rosec/config.toml" <<'TOML'
+# Keep this user comment.
+values = [
+  ["nested]value"]
+]
+include = [
+  "provider]settings.toml" # Keep this trailing comment.
+]
+user_value = "preserved"
+[prompt]
+backend = "user-prompt"
+[prompt.theme]
+background = "#00ffff"
+accent_color = "#00ffff"
+font_family = "Fixed Cyan Font"
+TOML
+cat >"$tmp/home/.config/rosec/omarchy-theme.toml" <<'TOML'
+[prompt]
+backend = "custom-prompt"
+info_format = "i18n:prompt.requested_by:{name}"
+
+[prompt.theme]
+background = "#00ffff"
+accent_color = "#00ffff"
+TOML
+cat >"$tmp/bin/omarchy" <<'SH'
+#!/bin/bash
+[[ $1 == "font" && $2 == "current" ]] || exit 1
+printf 'Fixture Font\n'
+SH
+cat >"$tmp/bin/hyprctl" <<'SH'
+#!/bin/bash
+printf '{"int":%s,"set":true}\n' "${TEST_HYPR_ROUNDING:-12}"
+SH
+chmod +x "$tmp/bin/omarchy" "$tmp/bin/hyprctl"
+HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/home/.config" PATH="$tmp/bin:$ROOT/bin:$PATH" \
+  "$ROOT/bin/omarchy-theme-set-rosec"
+HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/home/.config" PATH="$tmp/bin:$ROOT/bin:$PATH" \
+  "$ROOT/bin/omarchy-theme-set-rosec"
+python - "$tmp/home/.config/rosec/config.toml" "$tmp/home/.config/rosec/omarchy-theme.toml" <<'PY'
+import sys
+import tomllib
+from pathlib import Path
+
+config = tomllib.loads(Path(sys.argv[1]).read_text())
+theme = tomllib.loads(Path(sys.argv[2]).read_text())
+assert theme["prompt"]["backend"] == "custom-prompt"
+assert theme["prompt"]["info_format"] == "i18n:prompt.requested_by:{name}"
+assert config["include"] == ["omarchy-theme.toml", "provider]settings.toml"]
+assert config["user_value"] == "preserved"
+assert config["values"] == [["nested]value"]]
+assert config["prompt"]["backend"] == "user-prompt"
+assert "theme" not in config["prompt"]
+assert theme["prompt"]["theme"]["font_family"] == "Fixture Font"
+assert theme["prompt"]["theme"]["window_radius"] == 12
+assert theme["prompt"]["theme"]["control_radius"] == 12
+assert theme["prompt"]["theme"]["background"] == "#1a1b26"
+assert theme["prompt"]["theme"]["foreground"] == "#a9b1d6"
+assert theme["prompt"]["theme"]["accent_color"] == "#7aa2f7"
+assert theme["prompt"]["theme"]["input_background"] == "#13141c"
+assert theme["prompt"]["theme"]["input_text"] == "#a9b1d6"
+assert theme["prompt"]["theme"]["confirm_background"] == "#7aa2f7"
+assert theme["prompt"]["theme"]["cancel_background"] == "#292e42"
+assert config["include"].count("omarchy-theme.toml") == 1
+assert "# Keep this user comment." in Path(sys.argv[1]).read_text()
+assert "# Keep this trailing comment." in Path(sys.argv[1]).read_text()
+PY
+pass "RoSec theme sync preserves valid TOML includes and current desktop settings"
 
 # Headless, as install sets a language's font, it writes the configs and signals,
 # restarts and notifies nothing.
@@ -77,6 +170,61 @@ chmod +x "$tmp/list-bin/fc-list"
 [[ $(PATH="$tmp/list-bin:$PATH" "$ROOT/bin/omarchy-font-list") == $'JetBrainsMono Nerd Font\nMaple Mono NF CN' ]] ||
   fail "the font list offers single and dual width monospace fonts once each" "$(PATH="$tmp/list-bin:$PATH" "$ROOT/bin/omarchy-font-list")"
 pass "the font list offers single and dual width monospace fonts once each"
+
+HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/home/.config" TEST_HYPR_ROUNDING=0 PATH="$tmp/bin:$ROOT/bin:$PATH" \
+  "$ROOT/bin/omarchy-theme-set-rosec"
+python - "$tmp/home/.config/rosec/omarchy-theme.toml" <<'PY'
+import sys
+import tomllib
+from pathlib import Path
+
+theme = tomllib.loads(Path(sys.argv[1]).read_text())["prompt"]["theme"]
+assert theme["window_radius"] == 0
+assert theme["control_radius"] == 0
+PY
+pass "square Hyprland rounding makes the RoSec window and its buttons square"
+
+# Every built-in Omarchy theme must supply RoSec's complete prompt palette.
+for palette in "$ROOT"/themes/*/colors.toml; do
+  theme_name=${palette%/colors.toml}
+  theme_name=${theme_name##*/}
+  palette_home="$tmp/palettes/$theme_name"
+  mkdir -p "$palette_home/.local/state/omarchy/current/theme"
+  cp "$palette" "$palette_home/.local/state/omarchy/current/theme/colors.toml"
+  HOME="$palette_home" XDG_CONFIG_HOME="$palette_home/.config" PATH="$tmp/bin:$ROOT/bin:$PATH" \
+    "$ROOT/bin/omarchy-theme-set-rosec"
+  python - "$ROOT" "$palette" "$palette_home/.config/rosec/omarchy-theme.toml" <<'PY'
+import subprocess
+import sys
+import tomllib
+from pathlib import Path
+
+root, palette_path, theme_path = map(Path, sys.argv[1:])
+resolved = subprocess.check_output(
+  [str(root / "bin/omarchy-theme-color"), "--file", str(palette_path), "--all"],
+  text=True,
+)
+colors = dict(line.split("\t", 1) for line in resolved.splitlines())
+theme = tomllib.loads(theme_path.read_text())["prompt"]["theme"]
+mode = colors["mode"]
+expected = {
+  "background": colors["background"],
+  "foreground": colors["foreground"],
+  "label_color": colors["light_foreground"],
+  "accent_color": colors["accent"],
+  "input_background": colors["lighter_background"] if mode == "light" else colors["dark_background"],
+  "input_text": colors["foreground"],
+  "border_color": colors["accent"],
+  "confirm_background": colors["accent"],
+  "confirm_text": colors["background"] if mode == "light" else colors["dark_background"],
+  "cancel_background": colors["selection"],
+  "cancel_text": colors["selection_foreground"],
+}
+for key, value in expected.items():
+  assert theme[key] == value, (palette_path.parent.name, key, theme[key], value)
+PY
+done
+pass "RoSec prompt colors follow every bundled Omarchy theme"
 
 # Stub gsettings and treat foot as not running for omarchy-display-text-size
 # (after omarchy-font-set has run with the original pgrep=0 stub above).
