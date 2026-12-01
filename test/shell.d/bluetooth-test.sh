@@ -525,6 +525,12 @@ assert json.loads(sys.argv[1])["label"] == "AirPods Pro"
 PY
 pass "bluetooth CLI info resolves devices by name or hyphen/colon MAC address"
 
+status=0
+err=$(bt_cli info "l" 2>&1 >/dev/null) || status=$?
+(( status == 1 )) || fail "partial query matching a real device and an unrelated Fast Pair beacon should remain ambiguous" "got $status"
+[[ $err == *"ambiguous Bluetooth device 'l'; matches:"* ]] || fail "ambiguous partial query reports expected message" "$err"
+pass "bluetooth CLI keeps partial matches ambiguous across unrelated Fast Pair beacons"
+
 for blank in "" "   "; do
   status=0
   bt_cli forget "$blank" >/dev/null 2>&1 || status=$?

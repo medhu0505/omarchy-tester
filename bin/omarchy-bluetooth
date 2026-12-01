@@ -321,6 +321,17 @@ def read_device_info(address: str, fallback_name: str = "") -> dict | None:
     return record.info if record is not None else None
 
 
+def _drop_duplicate_fast_pair_beacons(records: list[DeviceRecord]) -> list[DeviceRecord]:
+    non_beacon_labels = {
+        r.info["label"].lower() for r in records if not r.fast_pair_beacon
+    }
+    return [
+        r
+        for r in records
+        if not (r.fast_pair_beacon and r.info["label"].lower() in non_beacon_labels)
+    ]
+
+
 def _list_device_records(
     *,
     include_unnamed: bool = False,
@@ -356,14 +367,7 @@ def _list_device_records(
             records.append(record)
 
     if not include_unnamed:
-        non_beacon_labels = {
-            r.info["label"].lower() for r in records if not r.fast_pair_beacon
-        }
-        records = [
-            r
-            for r in records
-            if not (r.fast_pair_beacon and r.info["label"].lower() in non_beacon_labels)
-        ]
+        records = _drop_duplicate_fast_pair_beacons(records)
 
     records.sort(
         key=lambda r: (
@@ -390,13 +394,6 @@ def list_devices(
             strict=strict,
         )
     ]
-
-
-def _narrow_matches(matches: list[DeviceRecord]) -> list[DeviceRecord]:
-    if len(matches) <= 1:
-        return matches
-    non_beacons = [r for r in matches if not r.fast_pair_beacon]
-    return non_beacons if non_beacons else matches
 
 
 def resolve_device(query: str) -> tuple[dict, bool]:
@@ -429,7 +426,7 @@ def resolve_device(query: str) -> tuple[dict, bool]:
 
     q = raw.lower()
     records = _list_device_records(include_unnamed=True, strict=True)
-    exact = _narrow_matches([
+    exact = _drop_duplicate_fast_pair_beacons([
         r
         for r in records
         if r.info["name"].lower() == q or r.info["alias"].lower() == q or r.info["label"].lower() == q
@@ -440,7 +437,7 @@ def resolve_device(query: str) -> tuple[dict, bool]:
         choices = ", ".join(f"{r.info['label']} ({r.info['address']})" for r in exact)
         raise RuntimeError(f"multiple Bluetooth devices match '{query}': {choices}")
 
-    partial = _narrow_matches([
+    partial = _drop_duplicate_fast_pair_beacons([
         r
         for r in records
         if q in r.info["name"].lower() or q in r.info["alias"].lower() or q in r.info["label"].lower()
