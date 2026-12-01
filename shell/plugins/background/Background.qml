@@ -14,10 +14,17 @@ Item {
   property var shell: null
   property bool suspended: false
   readonly property string home: Quickshell.env("HOME")
+  readonly property string cacheHome: Quickshell.env("XDG_CACHE_HOME") || (home + "/.cache")
+  readonly property string startupCacheDir: cacheHome + "/omarchy/background-startup"
   readonly property string stateHome: home + "/.local/state"
   readonly property string currentBackgroundLink: stateHome + "/omarchy/current/background"
   readonly property string currentThemeBackgrounds: stateHome + "/omarchy/current/theme/backgrounds"
 
+  property string startupBackgroundPath: ""
+  property string startupBackgroundSig: ""
+  property var startupCachedFiles: ({})
+  property string writtenStartupPrefix: ""
+  property var writtenStartupSizes: ({})
   property string currentBackground: ""
   property string displayedBackground: ""
   property string incomingBackground: ""
@@ -83,7 +90,7 @@ Item {
     var meta = nativeSizes[path]
     if (!meta || !meta.signature || meta.signature !== signature) return null
     var panel = panelForScreen(screen)
-    if (!panel || !panel.backgroundReady) return null
+    if (!panel || !panel.backgroundReady || panel.cachedStartupPath) return null
     var size = panel.decodeSize(path)
     if (size.width <= 0 || size.height <= 0) return null
     return {
@@ -264,7 +271,10 @@ Item {
     pruneNativeSizes()
   }
 
-  onReadyChanged: maybeFinishTransition()
+  onReadyChanged: {
+    maybeFinishTransition()
+    if (ready) scheduleStartupCacheSync()
+  }
 
   function prepareBackground(path) {
     path = String(path || "").trim()
@@ -451,7 +461,129 @@ Item {
     }
   }
 
-  Component.onCompleted: refreshBackground()
+  FileView {
+    id: startupMetaFile
+    path: root.startupCacheDir + "/meta.json"
+    blockLoading: true
+    watchChanges: false
+    printErrors: false
+  }
+
+  function dropStartupCache(sizeKey) {
+    var badPath = startupCachedFiles[sizeKey]
+    if (!badPath) return
+    var next = Object.assign({}, startupCachedFiles)
+    delete next[sizeKey]
+    startupCachedFiles = next
+    Quickshell.execDetached(["rm", "-f", "--", badPath, root.startupCacheDir + "/meta.json"])
+  }
+
+  function scheduleStartupCacheSync() {
+    if (root.suspended || !root.displayedBackground || root.isVideo(root.displayedBackground) || root.incomingBackground !== "") return
+    if (root.shell && root.shell.bootIntro && root.shell.bootIntro.startupPending) return
+    startupCacheTimer.restart()
+  }
+
+  function syncStartupCache() {
+    if (startupCacheProc.running || root.suspended || !root.displayedBackground || root.isVideo(root.displayedBackground) || root.incomingBackground !== "") return
+    if (root.shell && root.shell.bootIntro && root.shell.bootIntro.startupPending) return
+    var src = root.displayedBackground
+    if (/\.(ppm|bmp)$/i.test(src)) return
+    var nativeInfo = root.nativeSizes[src]
+    var sig = (nativeInfo && nativeInfo.signature) || root.seenPathSignatures[src]
+    if (!sig || !nativeInfo || !(nativeInfo.width > 0) || !(nativeInfo.height > 0)) return
+    var prefix = String(sig).replace(/[^0-9A-Za-z_-]/g, "_")
+    if (!prefix) return
+
+    var allSizes = []
+    var missing = []
+    var seenKeys = ({})
+    var samePrefix = root.writtenStartupPrefix === prefix
+    var matchesStartup = src === root.startupBackgroundPath && sig === root.startupBackgroundSig && (!root.writtenStartupPrefix || samePrefix)
+    for (var panel of backgrounds.instances) {
+      if (!panel.sized || panel.decodeWidth <= 0 || panel.decodeHeight <= 0) continue
+      var key = panel.decodeWidth + "x" + panel.decodeHeight
+      if (seenKeys[key]) continue
+      seenKeys[key] = true
+      allSizes.push(key)
+      if ((samePrefix && root.writtenStartupSizes[key]) || (matchesStartup && root.startupCachedFiles[key])) continue
+      missing.push(key)
+    }
+    if (missing.length === 0) return
+
+    var nextSizes = samePrefix ? Object.assign({}, root.writtenStartupSizes) : ({})
+    for (var i = 0; i < allSizes.length; i++) nextSizes[allSizes[i]] = true
+    startupCacheProc.targetPrefix = prefix
+    startupCacheProc.targetSizes = nextSizes
+    var omarchyPath = Quickshell.env("OMARCHY_PATH")
+    startupCacheProc.command = [
+      omarchyPath + "/shell/plugins/background/sync-startup-cache",
+      root.startupCacheDir, src, sig, String(nativeInfo.width), String(nativeInfo.height)
+    ].concat(allSizes)
+    startupCacheProc.running = true
+  }
+
+  Timer {
+    id: startupCacheTimer
+    interval: 1500
+    repeat: false
+    onTriggered: root.syncStartupCache()
+  }
+
+  Process {
+    id: startupCacheProc
+    property string targetPrefix: ""
+    property var targetSizes: ({})
+    onExited: function(exitCode) {
+      if (exitCode === 0) {
+        if (root.writtenStartupPrefix !== targetPrefix) root.startupCachedFiles = ({})
+        root.writtenStartupPrefix = targetPrefix
+        root.writtenStartupSizes = targetSizes
+      }
+    }
+  }
+
+  Connections {
+    target: root.shell && root.shell.bootIntro ? root.shell.bootIntro : null
+    function onStartupPendingChanged() {
+      if (!root.shell.bootIntro.startupPending) root.scheduleStartupCacheSync()
+    }
+  }
+
+  onDisplayedBackgroundChanged: scheduleStartupCacheSync()
+
+  Component.onCompleted: {
+    var startupPath = String(Quickshell.env("OMARCHY_STARTUP_BACKGROUND") || "").trim()
+    var canUseStartup = startupPath && (!root.shell || !root.shell.startupBackgroundConsumed)
+    if (canUseStartup) {
+      if (root.shell) root.shell.startupBackgroundConsumed = true
+      root.startupBackgroundPath = startupPath
+      var startupSig = String(Quickshell.env("OMARCHY_STARTUP_BACKGROUND_SIG") || "").trim()
+      root.startupBackgroundSig = startupSig
+      var rawMeta = String(startupMetaFile.text() || "").trim()
+      if (rawMeta && startupSig) {
+        try {
+          var meta = JSON.parse(rawMeta)
+          if (meta && meta.path === startupPath && meta.signature === startupSig && meta.width > 0 && meta.height > 0) {
+            var known = Object.assign({}, root.nativeSizes)
+            known[startupPath] = { width: meta.width, height: meta.height, signature: startupSig }
+            root.nativeSizes = known
+            root.seenPathSignatures[startupPath] = startupSig
+            if (meta.cached && typeof meta.cached === "object") {
+              root.startupCachedFiles = meta.cached
+              root.writtenStartupPrefix = String(startupSig).replace(/[^0-9A-Za-z_-]/g, "_")
+              var seeded = ({})
+              for (var k in meta.cached) seeded[k] = true
+              root.writtenStartupSizes = seeded
+            }
+          }
+        } catch (e) {}
+      }
+      setBackground(startupPath, false)
+    } else {
+      refreshBackground()
+    }
+  }
 
   Variants {
     id: backgrounds
@@ -496,9 +628,11 @@ Item {
       // the window's size and the wallpaper's native size so nothing is ever
       // decoded at native size first, and a wallpaper smaller than the screen
       // is decoded at its own size rather than scaled up to cover the screen.
-      readonly property bool sized: width > 0 && height > 0
-      readonly property int decodeWidth: sized ? Math.ceil(width * screen.devicePixelRatio) : 0
-      readonly property int decodeHeight: sized ? Math.ceil(height * screen.devicePixelRatio) : 0
+      readonly property int targetWidth: width > 0 ? width : (modelData ? modelData.width : 0)
+      readonly property int targetHeight: height > 0 ? height : (modelData ? modelData.height : 0)
+      readonly property bool sized: targetWidth > 0 && targetHeight > 0
+      readonly property int decodeWidth: sized ? Math.ceil(targetWidth * screen.devicePixelRatio) : 0
+      readonly property int decodeHeight: sized ? Math.ceil(targetHeight * screen.devicePixelRatio) : 0
 
       function decodeSize(path) {
         if (!sized || !path) return Qt.size(0, 0)
@@ -521,17 +655,30 @@ Item {
       WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
       exclusionMode: ExclusionMode.Ignore
 
+      readonly property string cachedStartupPath: {
+        if (!sized || !root.displayedBackground || root.reloadVersion !== 0) return ""
+        if (root.displayedBackground !== root.startupBackgroundPath) return ""
+        return root.startupCachedFiles[decodeWidth + "x" + decodeHeight] || ""
+      }
+
       // OWE owns video backgrounds. This layer draws stills, and stays empty
       // behind a video so OWE's own layer shows through.
       BackgroundMedia {
         id: base
         anchors.fill: parent
-        path: root.displayedBackground
+        path: panel.cachedStartupPath || root.displayedBackground
         version: root.reloadVersion
         cached: true
         constrainDecode: true
-        decodeSize: panel.decodeSize(root.displayedBackground)
-        onFailedChanged: if (failed) root.recoverBackground(path)
+        decodeSize: panel.cachedStartupPath ? Qt.size(panel.decodeWidth, panel.decodeHeight) : panel.decodeSize(root.displayedBackground)
+        onFailedChanged: {
+          if (!failed) return
+          if (panel.cachedStartupPath) {
+            root.dropStartupCache(panel.decodeWidth + "x" + panel.decodeHeight)
+          } else {
+            root.recoverBackground(path)
+          }
+        }
         onReadyChanged: panel.readyFrames = 0
       }
 

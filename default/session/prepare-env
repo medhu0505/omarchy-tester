@@ -1,0 +1,122 @@
+#!/bin/bash
+# Prepares the Omarchy Hyprland session environment and imports it into the
+# systemd user manager without spawning uwsm's Python runtime.
+
+set -o pipefail
+
+# Build search directories in uwsm's precedence order (lowest to highest):
+# XDG_DATA_DIRS (reversed), XDG_CONFIG_DIRS (reversed), then XDG_CONFIG_HOME.
+reverse_xdg_dirs() {
+  local raw=$1 IFS=: i
+  local -a parts=()
+  read -ra parts <<<"$raw"
+  for (( i = ${#parts[@]} - 1; i >= 0; i-- )); do
+    [[ -n ${parts[i]} ]] && printf '%s\n' "${parts[i]}"
+  done
+}
+
+declare -a search_dirs=()
+while IFS= read -r dir; do
+  search_dirs+=("$dir/uwsm")
+done < <(
+  reverse_xdg_dirs "${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+  reverse_xdg_dirs "${XDG_CONFIG_DIRS:-/etc/xdg}"
+  printf '%s\n' "${XDG_CONFIG_HOME:-$HOME/.config}"
+)
+
+# Collect env files in uwsm's exact order per directory:
+# env, env.d/*, env-hyprland, env-hyprland.d/*.
+should_skip_env_file() {
+  local base=${1##*/}
+  case $base in
+    .* | *.bak | *~ | *.disabled | *.example | *.sample | *.broken) return 0 ;;
+  esac
+  [[ -f $1 && -r $1 ]] || return 0
+  sh -n "$1" 2>/dev/null || {
+    echo "prepare-env: skipping $1 (syntax error)" >&2
+    return 0
+  }
+  return 1
+}
+
+declare -a env_files=()
+shopt -s nullglob
+for base in "${search_dirs[@]}"; do
+  [[ -d $base ]] || continue
+  for entry in "$base/env" "$base"/env.d/* "$base/env-hyprland" "$base"/env-hyprland.d/*; do
+    should_skip_env_file "$entry" || env_files+=("$entry")
+  done
+done
+shopt -u nullglob
+
+# Snapshot the environment before sourcing, then source all uwsm env files in a
+# POSIX sh subshell (without -u, matching uwsm) and diff before vs after so we
+# only import added/changed variables and propagate unsets without leaking
+# login-shell vars like TERM or SHELL.
+declare -A before=() after=()
+while IFS= read -r -d '' entry; do
+  before[${entry%%=*}]=${entry#*=}
+done < <(env -0)
+
+while IFS= read -r -d '' entry; do
+  after[${entry%%=*}]=${entry#*=}
+done < <(
+  exec 3>&1
+  /bin/sh -c '
+    export XDG_CURRENT_DESKTOP=Hyprland
+    export XDG_SESSION_DESKTOP=Hyprland
+    export XDG_SESSION_TYPE=wayland
+    export XDG_BACKEND=wayland
+    export UWSM_WAIT_VARNAMES="WAYLAND_DISPLAY HYPRLAND_INSTANCE_SIGNATURE"
+    for f in "$@"; do
+      . "$f" >&2 || echo "prepare-env: $f exited $?" >&2
+    done
+    exec env -0 >&3
+  ' _ "${env_files[@]}"
+)
+
+declare -a to_set=() to_unset=() imported_names=()
+for var in "${!after[@]}"; do
+  case $var in
+    PWD | OLDPWD | SHLVL | _ | TERM | SHELL | OMARCHY_SESSION_LOGGED) continue ;;
+    XDG_CURRENT_DESKTOP | XDG_SESSION_DESKTOP | XDG_SESSION_TYPE | XDG_BACKEND | UWSM_WAIT_VARNAMES) continue ;;
+  esac
+  if [[ ! -v before[$var] || ${before[$var]} != "${after[$var]}" ]]; then
+    to_set+=("$var=${after[$var]}")
+    imported_names+=("$var")
+  fi
+done
+
+for var in XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP XDG_SESSION_TYPE XDG_BACKEND UWSM_WAIT_VARNAMES; do
+  if [[ -v after[$var] ]]; then
+    to_set+=("$var=${after[$var]}")
+    imported_names+=("$var")
+  fi
+done
+
+for var in "${!before[@]}"; do
+  [[ -v after[$var] ]] || to_unset+=("$var")
+done
+if [[ -n ${XDG_RUNTIME_DIR:-} && -r $XDG_RUNTIME_DIR/uwsm/env_imported ]]; then
+  while IFS= read -r prev_var; do
+    [[ -n $prev_var && ! -v after[$prev_var] ]] && to_unset+=("$prev_var")
+  done <"$XDG_RUNTIME_DIR/uwsm/env_imported"
+fi
+[[ -v after[AQ_SPLASH_ADOPT] ]] || to_unset+=(AQ_SPLASH_ADOPT)
+
+if (( ${#to_set[@]} > 0 )); then
+  systemctl --user set-environment "${to_set[@]}" || exit $?
+fi
+if (( ${#to_unset[@]} > 0 )); then
+  systemctl --user unset-environment "${to_unset[@]}" 2>/dev/null || true
+fi
+
+if [[ -n ${XDG_RUNTIME_DIR:-} ]]; then
+  mkdir -p "$XDG_RUNTIME_DIR/uwsm"
+  if (( ${#imported_names[@]} > 0 )); then
+    printf '%s\n' "${imported_names[@]}" >"$XDG_RUNTIME_DIR/uwsm/env_imported"
+  else
+    rm -f "$XDG_RUNTIME_DIR/uwsm/env_imported"
+  fi
+  touch "$XDG_RUNTIME_DIR/uwsm/env_prepared"
+fi

@@ -94,9 +94,12 @@ udev_log="$tmpdir/udevadm-calls"
 udev_on_removed="$tmpdir/udev-on-removed"
 udev_on_monitor="$tmpdir/udev-on-monitor"
 
+adopt_marker="$tmpdir/adopt"
+
 sed \
   -e "s|^SIMPLEFB_DIR=.*|SIMPLEFB_DIR=$simplefb_dir|" \
   -e "s|^DRI_DIR=.*|DRI_DIR=$dri_dir|" \
+  -e "s|^ADOPT_MARKER=.*|ADOPT_MARKER=$adopt_marker|" \
   "$wait_drm_src" >"$wait_drm"
 chmod +x "$wait_drm"
 
@@ -130,13 +133,28 @@ SH
 }
 
 # Early KMS: no simpledrm bound, waits directly for existing /dev/dri/card0.
-rm -rf "$simplefb_dir" "$dri_dir"
+rm -rf "$simplefb_dir" "$dri_dir" "$adopt_marker"
 mkdir -p "$simplefb_dir" "$dri_dir"
 : >"$dri_dir/card0"
 run_wait_drm
 [[ $(<"$udev_log") == "wait --timeout=10 --initialized=true $dri_dir/card0" ]] ||
   fail "early-KMS boot waits only for /dev/dri/card0" "$(<"$udev_log")"
 pass "early-KMS boot waits only for /dev/dri/card0"
+
+# Adopt shortcut: skips udevadm wait when a native card is held and no simpledrm is bound.
+: >"$adopt_marker"
+run_wait_drm
+[[ ! -s $udev_log ]] ||
+  fail "adopt marker with native card and no simpledrm skips udevadm wait" "$(<"$udev_log")"
+pass "adopt marker with native card and no simpledrm skips udevadm wait"
+
+# Adopt with simpledrm still bound must NOT skip the handoff wait.
+mkdir -p "$simplefb_dir/simple-framebuffer.0"
+run_wait_drm "rm -rf '$simplefb_dir/simple-framebuffer.0'"
+grep -Fq "wait --timeout=5 --removed $simplefb_dir/simple-framebuffer.0" "$udev_log" ||
+  fail "adopt marker with simpledrm still bound waits for native GPU handoff" "$(<"$udev_log")"
+pass "adopt marker with simpledrm still bound waits for native GPU handoff"
+rm -f "$adopt_marker"
 
 # Late KMS: simpledrm bound, then unbound before real card1 is registered.
 rm -rf "$simplefb_dir" "$dri_dir"
@@ -242,3 +260,100 @@ PATH="$mock_bin:$PATH" OMARCHY_SOUNDWIRE_DEVICES_PATH="$sdw_dir" OMARCHY_SOUNDWI
 sleeps=$(wc -l <"$sleep_log")
 (( sleeps == 3 )) || fail "attached peripheral without a device number times out cleanly" "sleeps=$sleeps"
 pass "attached peripheral without a device number times out cleanly"
+
+# default/session/prepare-env: uwsm precedence, safe sourcing without set -u,
+# syntax/backup filtering, unset propagation, and no login-shell var leakage.
+prep_data="$tmpdir/prep-data"
+prep_cfg="$tmpdir/prep-cfg"
+prep_home="$tmpdir/prep-home"
+prep_rt="$tmpdir/prep-rt"
+prep_sc_log="$tmpdir/prep-systemctl.log"
+mkdir -p "$prep_data/uwsm/env.d" "$prep_cfg/uwsm/env-hyprland.d" "$prep_home/uwsm" "$prep_rt"
+
+cat >"$prep_data/uwsm/env" <<'SH'
+export ORDER=data-env
+export UNSET_REF="prefix:${DEFINITELY_UNSET_VAR}"
+export TO_DROP=keep
+SH
+cat >"$prep_data/uwsm/env.d/10-test" <<'SH'
+export ORDER="${ORDER}:data-envd"
+SH
+cat >"$prep_data/uwsm/env.d/20-skip.bak" <<'SH'
+export LEAKED_BAK=1
+SH
+cat >"$prep_data/uwsm/env.d/30-broken" <<'SH'
+if then fi (
+SH
+cat >"$prep_cfg/uwsm/env-hyprland" <<'SH'
+export ORDER="${ORDER}:cfg-hypr"
+SH
+cat >"$prep_cfg/uwsm/env-hyprland.d/10-final" <<'SH'
+export ORDER="${ORDER}:cfg-hyprd"
+unset PREEXISTING_VAR
+SH
+cat >"$prep_home/uwsm/env" <<'SH'
+echo "loading user env"
+export USER_VAR=from-home
+SH
+
+prep_bin="$tmpdir/prep-bin"
+mkdir -p "$prep_bin"
+cat >"$prep_bin/systemctl" <<'SH'
+#!/bin/bash
+printf '%s\n' "$*" >>"$PREP_SC_LOG"
+SH
+chmod +x "$prep_bin/systemctl"
+
+: >"$prep_sc_log"
+PATH="$prep_bin:$PATH" \
+  PREP_SC_LOG="$prep_sc_log" \
+  XDG_DATA_DIRS="$prep_data" \
+  XDG_CONFIG_DIRS="$prep_cfg" \
+  XDG_CONFIG_HOME="$prep_home" \
+  XDG_RUNTIME_DIR="$prep_rt" \
+  PREEXISTING_VAR="old" \
+  TERM="xterm-256color" \
+  OMARCHY_SESSION_LOGGED="1" \
+  "$ROOT/default/session/prepare-env" 2>/dev/null
+
+grep -Fq "ORDER=data-env:data-envd:cfg-hypr:cfg-hyprd" "$prep_sc_log" ||
+  fail "prepare-env sources uwsm directories and files in uwsm order" "$(<"$prep_sc_log")"
+grep -Fq "UNSET_REF=prefix:" "$prep_sc_log" ||
+  fail "prepare-env expands unset variables without failing under set -u" "$(<"$prep_sc_log")"
+grep -Fq "USER_VAR=from-home" "$prep_sc_log" ||
+  fail "prepare-env imports user uwsm env overrides" "$(<"$prep_sc_log")"
+! grep -Fq "loading user env" "$prep_sc_log" ||
+  fail "prepare-env keeps stdout from sourced env files out of set-environment" "$(<"$prep_sc_log")"
+! grep -Fq "LEAKED_BAK=" "$prep_sc_log" ||
+  fail "prepare-env skips backup env files" "$(<"$prep_sc_log")"
+! grep -Fq "TERM=" "$prep_sc_log" && ! grep -Fq "OMARCHY_SESSION_LOGGED=" "$prep_sc_log" ||
+  fail "prepare-env does not leak login-shell variables" "$(<"$prep_sc_log")"
+grep -Fq "unset-environment" "$prep_sc_log" && grep -Fq "PREEXISTING_VAR" "$prep_sc_log" ||
+  fail "prepare-env propagates unset variables to systemd" "$(<"$prep_sc_log")"
+[[ -e $prep_rt/uwsm/env_prepared ]] ||
+  fail "prepare-env marks runtime env_prepared"
+[[ -e $prep_rt/uwsm/env_imported ]] ||
+  fail "prepare-env records imported variable names for logout cleanup"
+
+# Logout cleanup unsets user-imported variables as well as Wayland session vars.
+: >"$prep_sc_log"
+PATH="$prep_bin:$PATH" PREP_SC_LOG="$prep_sc_log" XDG_RUNTIME_DIR="$prep_rt" \
+  "$ROOT/default/session/cleanup-env"
+grep -Fq "unset-environment" "$prep_sc_log" && grep -Fq "USER_VAR" "$prep_sc_log" && grep -Fq "WAYLAND_DISPLAY" "$prep_sc_log" ||
+  fail "cleanup-env unsets user-imported and Wayland session variables" "$(<"$prep_sc_log")"
+[[ ! -e $prep_rt/uwsm/env_prepared && ! -e $prep_rt/uwsm/env_imported ]] ||
+  fail "cleanup-env removes runtime marker files"
+
+rm -f "$prep_rt/uwsm/env_prepared"
+cat >"$prep_bin/systemctl" <<'SH'
+#!/bin/bash
+[[ $1 == "--user" && $2 == "set-environment" ]] && exit 1
+exit 0
+SH
+chmod +x "$prep_bin/systemctl"
+if PATH="$prep_bin:$PATH" XDG_DATA_DIRS="$prep_data" XDG_CONFIG_DIRS="$prep_cfg" XDG_CONFIG_HOME="$prep_home" XDG_RUNTIME_DIR="$prep_rt" "$ROOT/default/session/prepare-env" 2>/dev/null; then
+  fail "prepare-env fails when systemctl set-environment fails"
+fi
+[[ ! -e $prep_rt/uwsm/env_prepared ]] ||
+  fail "prepare-env does not mark env_prepared after set-environment failure"
+pass "prepare-env matches uwsm precedence, filters bad files, and propagates unsets"

@@ -3,7 +3,9 @@
 # ends with it, and so does the session (see session), so `plymouth
 # ask-for-password` moves the prompt to the console.
 
-quickshell --path /usr/lib/omarchy-splash/ui >>/run/omarchy-splash/ui.log 2>&1
+QT_NO_XDG_DESKTOP_PORTAL=1 QT_QPA_PLATFORMTHEME="" \
+  QS_NO_RELOAD_POPUP=1 QS_DISABLE_CRASH_HANDLER=1 \
+  quickshell --path /usr/lib/omarchy-splash/ui >>/run/omarchy-splash/ui.log 2>&1
 
 # The sway that started this one, which names its IPC socket after its pid
 # (sway-ipc.<uid>.<pid>.sock), and not one the session has started since.

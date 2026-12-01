@@ -30,39 +30,56 @@ session=$(cat "$run/session.pid" 2>/dev/null)
 rm -f "$run/session.pid"
 if [ -n "$session" ] && [ "$(cat "/proc/$session/comm" 2>/dev/null)" = session ]; then
   # Where the progress bar is, for the startup cover's bar to start there
-  # (shell/startup-cover.qml): its value, or "none" while it shows none. Only
-  # the splash's Quickshell is in $run's runtime directory to answer. In the
-  # initramfs, whose busybox has no timeout, nothing answers, and no cover
-  # follows there.
-  for ui in $(pidof quickshell); do
-    progress=$(XDG_RUNTIME_DIR=$run/runtime timeout 1 quickshell ipc --pid "$ui" call splash progress 2>/dev/null) && break
-  done
+  # (shell/startup-cover.qml): its value, or "none" while it shows none.
+  # ui/shell.qml persists this file directly so stop avoids spawning a cold
+  # `quickshell ipc` client (~150-200ms). Fall back to IPC only when an older
+  # initramfs image did not write the file.
+  progress=$(cat "$run/progress" 2>/dev/null)
+  case $progress in
+    none | [0-9]*) ;;
+    *)
+      progress=""
+      for ui in $(pidof quickshell); do
+        progress=$(XDG_RUNTIME_DIR=$run/runtime timeout 1 quickshell ipc --pid "$ui" call splash progress 2>/dev/null) && break
+      done
+      ;;
+  esac
   case $progress in
     none | [0-9]*) echo "$progress" >/run/omarchy-splash-progress ;;
   esac
   # Tells the session not to start the splash again (see session).
   touch "$run/stopping"
-  signal_splash TERM sway
-  i=0
-  while kill -0 "$session" 2>/dev/null && [ "$i" -lt 30 ]; do
-    sleep 0.1
-    i=$((i + 1))
-  done
-  if kill -0 "$session" 2>/dev/null; then
+  # In the real root with omarchy-splash-hold holding the displays open, seatd
+  # cannot reopen /dev/tty1 anyway (its root is the deleted initramfs). Killing
+  # the splash processes directly releases DRM master immediately (~5ms instead
+  # of ~80ms) while the holder keeps the last splash frame lit for Hyprland.
+  if [ -e /run/omarchy-splash-hold/adopt ]; then
     signal_splash KILL quickshell sway seatd seatd-launch
     kill -9 "$session" 2>/dev/null
-    # A killed seatd leaves the console keyboard off. Turn it back on in the
-    # mode the keymap hook chose, so a prompt there can be typed into, even
-    # though the screen can stay dark.
-    if [ -e /keymap.bin ] && [ ! -e /keymap.utf8 ]; then
-      kbd_mode -a -C /dev/console
-    else
-      kbd_mode -u -C /dev/console
+    killed=1
+  else
+    signal_splash TERM sway
+    i=0
+    while kill -0 "$session" 2>/dev/null && [ "$i" -lt 300 ]; do
+      sleep 0.01
+      i=$((i + 1))
+    done
+    if kill -0 "$session" 2>/dev/null; then
+      signal_splash KILL quickshell sway seatd seatd-launch
+      kill -9 "$session" 2>/dev/null
+      # A killed seatd leaves the console keyboard off. Turn it back on in the
+      # mode the keymap hook chose, so a prompt there can be typed into, even
+      # though the screen can stay dark.
+      if [ -e /keymap.bin ] && [ ! -e /keymap.utf8 ]; then
+        kbd_mode -a -C /dev/console
+      else
+        kbd_mode -u -C /dev/console
+      fi
     fi
   fi
 fi
 # Whatever of the splash outlived its session.
-signal_splash KILL quickshell sway seatd seatd-launch
+[ "${killed:-0}" = 1 ] || signal_splash KILL quickshell sway seatd seatd-launch
 if [ -e "$run/shm" ]; then
   umount /dev/shm && rmdir /dev/shm
   rm -f "$run/shm"

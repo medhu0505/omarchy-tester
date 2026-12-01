@@ -47,17 +47,24 @@ has_connectors() {
   return 1
 }
 
-# Looks for a GPU every tenth of a second, $1 times at most: there is no file
-# watcher in the initramfs. With $2=any (used when a pre-built UKI omits kms),
-# a firmware framebuffer settles immediately instead of waiting 8 seconds for a
-# native driver that is not in the initramfs.
+# Looks for a GPU: every 50ms during the first second so late-binding native
+# KMS drivers start the splash quickly without racing mid-probe setup, then
+# every tenth of a second up to $1 tenths of a second total. With $2=any (used
+# when a pre-built UKI omits kms), a firmware framebuffer settles immediately
+# instead of waiting 8 seconds for a native driver that is not in the initramfs.
 wait_native() {
+  local limit=$(( $1 * 2 ))
   i=0
   find_cards
-  while [ -z "$native" ] && [ ! -e "$run/stopping" ] && [ "$i" -lt "$1" ]; do
+  while [ -z "$native" ] && [ ! -e "$run/stopping" ] && [ "$i" -lt "$limit" ]; do
     [ "${2:-}" = any ] && [ -n "$firmware" ] && break
-    sleep 0.1
-    i=$((i + 1))
+    if [ "$i" -lt 20 ]; then
+      sleep 0.05
+      i=$((i + 1))
+    else
+      sleep 0.1
+      i=$((i + 2))
+    fi
     find_cards
   done
 }

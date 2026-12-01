@@ -9,10 +9,20 @@ shopt -s nullglob
 
 SIMPLEFB_DIR=/sys/bus/platform/drivers/simple-framebuffer
 DRI_DIR=/dev/dri
+ADOPT_MARKER=/run/omarchy-splash-hold/adopt
+
+# If omarchy-splash-hold already holds a native DRM card (no simple-framebuffer
+# still bound and at least one card node present), the GPU driver is already
+# initialized and ready for the compositor to adopt.
+simplefbs=("$SIMPLEFB_DIR"/simple-framebuffer.*)
+cards=("$DRI_DIR"/card[0-9]*)
+if [[ -e $ADOPT_MARKER ]] && (( ${#simplefbs[@]} == 0 && ${#cards[@]} > 0 )); then
+  exit 0
+fi
 
 # If simpledrm is still holding the framebuffer, wait for the real GPU driver
 # to unbind it (bounded for nomodeset/simpledrm-only systems).
-for fb in "$SIMPLEFB_DIR"/simple-framebuffer.*; do
+for fb in "${simplefbs[@]}"; do
   udevadm wait --timeout=5 --removed "$fb" || true
 done
 

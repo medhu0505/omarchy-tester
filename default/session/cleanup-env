@@ -1,0 +1,29 @@
+#!/bin/bash
+# Cleans up session environment variables imported by prepare-env and the
+# Wayland compositor when the Hyprland session stops.
+
+set -uo pipefail
+
+declare -a vars=(
+  WAYLAND_DISPLAY
+  DISPLAY
+  HYPRLAND_INSTANCE_SIGNATURE
+  HYPRLAND_CMD
+  XDG_CURRENT_DESKTOP
+  XDG_SESSION_DESKTOP
+  XDG_SESSION_TYPE
+  XDG_BACKEND
+  AQ_SPLASH_ADOPT
+  UWSM_WAIT_VARNAMES
+)
+
+if [[ -n ${XDG_RUNTIME_DIR:-} && -r $XDG_RUNTIME_DIR/uwsm/env_imported ]]; then
+  while IFS= read -r var; do
+    [[ -n $var ]] && vars+=("$var")
+  done <"$XDG_RUNTIME_DIR/uwsm/env_imported"
+fi
+
+systemctl --user unset-environment "${vars[@]}" 2>/dev/null || true
+if [[ -n ${XDG_RUNTIME_DIR:-} ]]; then
+  rm -f "$XDG_RUNTIME_DIR/uwsm/env_prepared" "$XDG_RUNTIME_DIR/uwsm/env_imported"
+fi

@@ -1,7 +1,50 @@
 #!/bin/bash
-# The desktop session the login screen and autologin start: Omarchy's
-# Hyprland under uwsm, as default/wayland-sessions/omarchy.desktop runs it.
+# The desktop session the login screen and autologin start: Omarchy's Hyprland
+# managed by systemd's wayland-session-envelope@hyprland.desktop.target without
+# spawning uwsm's Python startup chain or triggering a user daemon-reload.
 #
 # greetd runs it on the login screen's console, so its output goes to the
 # journal instead of onto the screen while Hyprland starts.
-exec systemd-cat --identifier=omarchy-session uwsm start -g -1 -e -D Hyprland hyprland.desktop
+
+if [[ ${OMARCHY_SESSION_LOGGED:-} != "1" ]]; then
+  export OMARCHY_SESSION_LOGGED=1
+  exec systemd-cat --identifier=omarchy-session "$0" "$@"
+fi
+
+set -uo pipefail
+
+unit="wayland-session-envelope@hyprland.desktop.target"
+runtime_uwsm="${XDG_RUNTIME_DIR:?}/uwsm"
+mkdir -p "$runtime_uwsm"
+
+# Write session seat metadata consumed by uwsm-managed user units
+# (wayland-wm@.service, wayland-wm-app-daemon.service, autostart apps).
+{
+  [[ -n ${XDG_SEAT:-} ]] && printf 'XDG_SEAT=%s\n' "$XDG_SEAT"
+  [[ -n ${XDG_SESSION_ID:-} ]] && printf 'XDG_SESSION_ID=%s\n' "$XDG_SESSION_ID"
+  [[ -n ${XDG_VTNR:-} ]] && printf 'XDG_VTNR=%s\n' "$XDG_VTNR"
+} >"$runtime_uwsm/env_session.conf"
+
+# Prepare and import the session environment once before starting the target.
+if [[ -x /usr/share/omarchy/default/session/prepare-env ]]; then
+  /usr/share/omarchy/default/session/prepare-env || echo "login-session: prepare-env failed ($?)" >&2
+fi
+
+start_pid=""
+stop_session() {
+  trap '' TERM HUP INT
+  systemctl --user stop "$unit" &
+  [[ -n $start_pid ]] && wait "$start_pid"
+  exit $?
+}
+
+trap stop_session TERM HUP INT
+
+{
+  trap '' TERM HUP INT
+  exec systemctl --user start --wait "$unit"
+} &
+start_pid=$!
+
+wait "$start_pid"
+exit $?

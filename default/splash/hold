@@ -52,18 +52,18 @@ splash_devices() {
 # its master, and logind could then not make the compositor master. sway is the
 # master while the splash is up, but it may just have gone.
 drop_master() {
-  python3 -I - "$@" <<'EOF'
-import errno, fcntl, sys
-
-for arg in sys.argv[1:]:
-    fd, device = arg.split(":", 1)
-    try:
-        fcntl.ioctl(int(fd), 0x641F)  # DRM_IOCTL_DROP_MASTER
-        print(f"{device} had no DRM master, so its opening made one; dropped it")
-    except OSError as error:
-        if error.errno != errno.EINVAL:  # EINVAL: not the master
-            sys.exit(f"cannot drop DRM master of {device}: {error.strerror}")
-EOF
+  perl -e '
+    use Errno qw(EINVAL);
+    for my $arg (@ARGV) {
+      my ($fd, $device) = split(/:/, $arg, 2);
+      open(my $fh, "<&=", int($fd)) or die "cannot access fd $fd for $device: $!\n";
+      if (ioctl($fh, 0x641F, 0)) {
+        print "$device had no DRM master, so its opening made one; dropped it\n";
+      } elsif ($! != EINVAL) {
+        die "cannot drop DRM master of $device: $!\n";
+      }
+    }
+  ' -- "$@"
 }
 
 # Waits until logind holds every device in nodes for a session, whose
@@ -109,6 +109,21 @@ if (( ${#nodes[@]} == 0 )); then
   exit 0
 fi
 
+# Open and hold the displays first, then notify systemd immediately so
+# omarchy-splash-stop and greetd do not wait for inotifywait to start.
+# wait_for_session checks logind's open fds before reading inotify events, so a
+# compositor that takes a display before the watch is established is still seen.
+opened=()
+for node in "${nodes[@]}"; do
+  exec {fd}<"$node" || exit 1
+  opened+=("$fd:$node")
+done
+drop_master "${opened[@]}" || exit 1
+
+touch "$adopt"
+systemd-notify --ready
+echo "holding ${nodes[*]} for the next compositor"
+
 # A compositor takes a device through logind, which opens it, then reads the
 # device's events. The open is reported before logind has the file, so the
 # reads look again.
@@ -126,17 +141,11 @@ if [[ $line != "Watches established." ]]; then
   exit 1
 fi
 
-# Opened once the watch is up, which would otherwise keep them open too.
-opened=()
-for node in "${nodes[@]}"; do
-  exec {fd}<"$node" || exit 1
-  opened+=("$fd:$node")
+logind=""
+logind_deadline=$((SECONDS + 15))
+while [[ -z $logind ]] && (( SECONDS < logind_deadline )); do
+  logind=$(pidof systemd-logind 2>/dev/null || true)
+  [[ -n $logind ]] || sleep 0.02
 done
-drop_master "${opened[@]}" || exit 1
-
-touch "$adopt"
-systemd-notify --ready
-echo "holding ${nodes[*]} for the next compositor"
-
-logind=$(pidof systemd-logind)
+[[ -n $logind ]] || exit 0
 wait_for_session

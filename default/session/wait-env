@@ -1,0 +1,26 @@
+#!/bin/bash
+# Waits for the session activation variables (WAYLAND_DISPLAY and
+# HYPRLAND_INSTANCE_SIGNATURE by default) to appear in the systemd user
+# activation environment, replacing uwsm's Python waitenv process.
+
+set -uo pipefail
+
+read -ra wait_vars <<< "${UWSM_WAIT_VARNAMES:-WAYLAND_DISPLAY}"
+
+for ((i = 0; i < 1200; i++)); do
+  env_out=$(systemctl --user show-environment 2>/dev/null || true)
+  all_present=1
+  for var in "${wait_vars[@]}"; do
+    if [[ $'\n'$env_out != *$'\n'"$var="* ]]; then
+      all_present=0
+      break
+    fi
+  done
+  if (( all_present )); then
+    exit 0
+  fi
+  sleep 0.025
+done
+
+echo "Timed out waiting for ${wait_vars[*]}" >&2
+exit 1

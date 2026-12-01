@@ -1,0 +1,44 @@
+#!/bin/bash
+
+set -euo pipefail
+
+dir=$1
+src=$2
+sig=$3
+width=$4
+height=$5
+shift 5
+
+prefix=$(printf '%s' "$sig" | tr -c '0-9A-Za-z_-' '_')
+mkdir -p "$dir"
+
+for f in "$dir"/*.ppm; do
+  [[ -e $f ]] || continue
+  base=${f##*/}
+  [[ $base == "$prefix"-* ]] || rm -f "$f"
+done
+
+cached_json="{}"
+for size in "$@"; do
+  dst="$dir/$prefix-$size.ppm"
+  if [[ ! -s $dst ]]; then
+    tmp="$dst.tmp.$$"
+    if magick "$src" -resize "${size}^" -gravity center -extent "$size" "ppm:$tmp" 2>/dev/null; then
+      mv -f "$tmp" "$dst"
+    else
+      rm -f "$tmp"
+      continue
+    fi
+  fi
+  cached_json=$(jq -cn --argjson obj "$cached_json" --arg k "$size" --arg v "$dst" '$obj + {($k): $v}')
+done
+
+meta_tmp="$dir/meta.json.tmp.$$"
+jq -cn \
+  --arg path "$src" \
+  --arg signature "$sig" \
+  --argjson width "$width" \
+  --argjson height "$height" \
+  --argjson cached "$cached_json" \
+  '{path: $path, signature: $signature, width: $width, height: $height, cached: $cached}' >"$meta_tmp"
+mv -f "$meta_tmp" "$dir/meta.json"

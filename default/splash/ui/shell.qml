@@ -149,6 +149,36 @@ ShellRoot {
     printErrors: false
   }
 
+  // Persisted progress for default/splash/stop so it does not have to spawn a
+  // cold `quickshell ipc` client during boot handoff. Written on phase and
+  // progress changes rather than on a polling timer.
+  property real lastPersistedProgress: -1
+
+  FileView {
+    id: progressFile
+    path: root.run + "/progress"
+    preload: false
+    atomicWrites: true
+    printErrors: false
+  }
+
+  onProgressChanged: {
+    if (phase === "progress" && Math.abs(progress - lastPersistedProgress) >= 0.02) {
+      lastPersistedProgress = progress
+      progressFile.setText(String(progress) + "\n")
+    }
+  }
+
+  onPhaseChanged: {
+    if (phase === "progress") {
+      lastPersistedProgress = progress
+      progressFile.setText(String(progress) + "\n")
+    } else {
+      lastPersistedProgress = -1
+      progressFile.setText("none\n")
+    }
+  }
+
   // Tells the session not to start the splash again (see session).
   FileView {
     id: dismissedFile
@@ -247,5 +277,8 @@ ShellRoot {
     }
   }
 
-  Component.onCompleted: readyFile.setText("1\n")
+  Component.onCompleted: {
+    progressFile.setText("none\n")
+    readyFile.setText("1\n")
+  }
 }
