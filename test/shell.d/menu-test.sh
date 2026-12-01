@@ -199,11 +199,48 @@ assert(
   'menu ranks a shallower equal match above a deeper submenu'
 )
 
+// Remove descendants stay inside Remove when searching from outside it, while
+// app rows match desktop comments and full desktop IDs below curated matches.
+assert(rankBase.items.remove && rankBase.items['setup.plugin.remove'], 'shipped menu carries remove and setup.plugin.remove')
+assert(menu.inSearchScope(rankBase.items, 'remove', 'root'), 'menu keeps the Remove submenu itself in root search')
+assert(menu.inSearchScope(rankBase.items, 'setup.plugin.remove', 'root'), 'menu keeps unrelated remove actions outside the Remove tree searchable')
+
+const claudeRow = menu.appRow(
+  { id: 'com.anthropic.Claude', icon: 'claude-desktop', comment: 'Desktop application for Claude.ai', keywords: ['AI', 'Chat', 'Claude'] },
+  'Claude',
+  'AI Assistant'
+)
+const opencodeRow = menu.appRow({ id: 'ai.opencode.desktop', icon: 'opencode', comment: '', keywords: [] }, 'OpenCode', '')
+const biosAppRow = menu.appRow({ id: 'com.example.FirmwareHelper', icon: 'fw', comment: 'Reboot into BIOS setup', keywords: [] }, 'Firmware Helper', '')
+assert(menu.matchesQuery(claudeRow, 'claude desk', true), 'menu matches an app comment prefix while typing')
+assert(menu.matchesQuery(opencodeRow, 'ai.opencode.desktop', true), 'menu matches an app through its full desktop id')
+
+const searchMenu = menu.mergeAppRows(rankBase.items, rankBase.itemOrder, [claudeRow, biosAppRow])
+const disabledInstalled = { 'install.ai.desktop.claude': true }
+const runSearch = (active, query) => searchMenu.itemOrder
+  .map(id => searchMenu.items[id])
+  .filter(item =>
+    item && item.id !== 'root'
+    && menu.inSearchScope(searchMenu.items, item.id, active)
+    && menu.matchesQuery(item, query, !menu.isDisabled(disabledInstalled, item))
+  )
+  .sort((a, b) => menu.searchScore(searchMenu.items, a, query) - menu.searchScore(searchMenu.items, b, query))
+  .map(item => item.id)
+assertDeepEqual(runSearch('root', 'claude desktop'), ['apps.com.anthropic.Claude'], 'root search for installed claude desktop returns only the app')
+assertDeepEqual(runSearch('remove', 'claude desktop'), ['remove.ai.desktop.claude'], 'searching inside Remove still finds Remove > Claude Desktop')
+assert(
+  menu.matchesQuery(searchMenu.items['system.firmware'], 'reboot bios', true)
+    && menu.matchesQuery(searchMenu.items['apps.com.example.FirmwareHelper'], 'reboot bios', true)
+    && menu.searchScore(searchMenu.items, searchMenu.items['system.firmware'], 'reboot bios')
+      < menu.searchScore(searchMenu.items, searchMenu.items['apps.com.example.FirmwareHelper'], 'reboot bios'),
+  'multi-word menu label outranks an app matching only through its desktop comment'
+)
+
 // Routing: htop ships `Keywords=system;...`, which app rows carry as aliases.
 // An installed app must never capture a menu route (SUPER+ESCAPE opens the
 // `system` menu), while its keywords keep working for search.
 const routed = menu.mergeAppRows(rankBase.items, rankBase.itemOrder, [
-  { id: 'apps.htop', parent: 'apps', kind: 'app', label: 'Htop', description: 'Process Viewer', aliases: ['Process Viewer', 'system', 'process'] }
+  menu.appRow({ id: 'htop', keywords: ['system', 'process'] }, 'Htop', 'Process Viewer')
 ])
 assertEqual(menu.resolveRoute(routed.items, routed.itemOrder, 'system'), 'system', 'menu routes an exact id even when an app keyword matches it')
 assertEqual(menu.resolveRoute(routed.items, routed.itemOrder, 'process'), 'process', 'menu never routes to an app row through its keywords')
@@ -409,6 +446,11 @@ assertDeepEqual(
       'SUPER + K                           → Keybindings',
       'SUPER + RETURN                      → Terminal',
       'SUPER + Z                           → Zoom in'
+    ],
+    stackedOptions: [
+      '\tSUPER + K\tKeybindings',
+      '\tSUPER + RETURN\tTerminal',
+      '\tSUPER + Z\tZoom in'
     ]
   },
   'keybindings record parser keeps tabs inside command arguments and skips blank lines'
@@ -485,6 +527,40 @@ jq -e '
 ' "$select_tmp/input.json" >/dev/null || fail "omarchy-menu-input builds the expected JSON payload" "$(cat "$select_tmp/input.json")"
 pass "omarchy-menu-input builds the expected JSON payload"
 
+# Non-numeric dimension values fail immediately without summoning the menu shell.
+for bad_case in \
+  "input:--width:abc" \
+  "input:--width:-10" \
+  "input:--width:400.5" \
+  "input:--width:" \
+  "select:--width:abc" \
+  "select:--maxheight:abc" \
+  "select:--height:abc" \
+  "select:--width:-10" \
+  "select:--width:--multiple" \
+  "input:--width:0" \
+  "select:--width:0" \
+  "select:--maxheight:0" \
+  "select:--height:0"; do
+  IFS=: read -r kind flag val <<<"$bad_case"
+  rm -f "$select_tmp/bad-summon.json" "$select_tmp/bad.err"
+  status=0
+  if [[ $kind == "input" ]]; then
+    PATH="$select_tmp/bin:$PATH" PAYLOAD_OUT="$select_tmp/bad-summon.json" FAKE_ANSWER="One" \
+      "$ROOT/bin/omarchy-menu-input" "Prompt" "$flag" "$val" >/dev/null 2>"$select_tmp/bad.err" || status=$?
+  else
+    PATH="$select_tmp/bin:$PATH" PAYLOAD_OUT="$select_tmp/bad-summon.json" FAKE_ANSWER="One" \
+      "$ROOT/bin/omarchy-menu-select" "Pick" "One" "Two" -- "$flag" "$val" >/dev/null 2>"$select_tmp/bad.err" || status=$?
+  fi
+  (( status == 1 )) ||
+    fail "omarchy-menu-$kind rejects non-numeric $flag '$val'" "exit $status: $(cat "$select_tmp/bad.err")"
+  grep -qF -- "omarchy-menu-$kind: $flag requires a numeric value" "$select_tmp/bad.err" ||
+    fail "omarchy-menu-$kind names numeric error for $flag '$val'" "$(cat "$select_tmp/bad.err")"
+  [[ ! -e $select_tmp/bad-summon.json ]] ||
+    fail "non-numeric $kind $flag '$val' must not summon omarchy-shell"
+done
+pass "omarchy-menu-input and omarchy-menu-select reject non-numeric dimensions"
+
 # The Snapshots provider lists systemd-boot's entries. On Limine its menu is
 # hidden, and a search must not run omarchy-snapshot list there: it asks sudo
 # for snapper's table, with no terminal to ask in.
@@ -501,3 +577,56 @@ rows=$(BOOT_BACKEND=limine CALLS="$select_tmp/snapshot-calls" PATH="$select_tmp/
 rows=$(BOOT_BACKEND=systemd-boot CALLS="$select_tmp/snapshot-calls" PATH="$select_tmp/snapshots:$PATH" bash -c "$snapshots_script")
 [[ $rows == $'Snapshot 12 (update)\t12\t' ]] || fail "on systemd-boot the Snapshots provider lists the entries" "$rows"
 pass "the Snapshots provider lists systemd-boot's entries and asks nothing of Limine"
+
+# Only an actually changed layout event may restart the keybindings refresh:
+# fcitx5's virtual keyboard reports the same layout on every focus change, and
+# each restart ran the scanner, which executes the user's configuration live.
+run_node_test <<'JS'
+const fs = require('fs')
+const src = fs.readFileSync(path.join(root, 'shell/plugins/menu/Menu.qml'), 'utf8')
+const match = src.match(/function onRawEvent\(event\) \{([\s\S]*?)\n    \}/)
+assert(match, 'Menu.qml still handles Hyprland raw events in a onRawEvent handler')
+
+const restarts = []
+const keybindingsRefreshTimer = { restart: () => restarts.push(restarts.length + 1) }
+const rootScope = {}
+const handler = new Function('root', 'keybindingsRefreshTimer', 'event', match[1])
+
+const layoutEvent = (data) => ({ name: 'activelayout', data })
+
+// fcitx5's virtual keyboard repeats the identical notification per focus change.
+handler(rootScope, keybindingsRefreshTimer, layoutEvent('hl-virtual-keyboard-fcitx5,English (US)'))
+handler(rootScope, keybindingsRefreshTimer, layoutEvent('hl-virtual-keyboard-fcitx5,English (US)'))
+assertEqual(restarts.length, 1, 'an unchanged activelayout does not restart the keybindings refresh again')
+
+// A real layout switch carries different data and must refresh.
+handler(rootScope, keybindingsRefreshTimer, layoutEvent('hl-virtual-keyboard-fcitx5,German'))
+assertEqual(restarts.length, 2, 'a changed layout restarts the keybindings refresh')
+
+// A second keyboard reporting its layout is a new event and refreshes.
+handler(rootScope, keybindingsRefreshTimer, layoutEvent('at-translated-set-2-keyboard,English (US)'))
+assertEqual(restarts.length, 3, 'another keyboard reporting the same layout restarts the refresh')
+
+// A reload can change the binds without a layout change, so it always refreshes.
+handler(rootScope, keybindingsRefreshTimer, { name: 'configreloaded' })
+handler(rootScope, keybindingsRefreshTimer, { name: 'configreloaded' })
+assertEqual(restarts.length, 5, 'configreloaded keeps restarting the keybindings refresh')
+
+// The name is checked before anything else touches the event.
+handler(rootScope, keybindingsRefreshTimer, null)
+handler(rootScope, keybindingsRefreshTimer, { name: 'window-focus-changed' })
+assertEqual(restarts.length, 5, 'unrelated events restart nothing')
+pass('redundant layout events do not rerun the keybindings scan')
+JS
+
+# An empty XDG_STATE_HOME must not turn the titlebar flag into /omarchy/...
+titlebar_home=$(mktemp -d)
+mkdir -p "$titlebar_home/.local/state/omarchy/toggles/hypr"
+printf 'off\n' >"$titlebar_home/.local/state/omarchy/toggles/hypr/window-no-titlebars.lua"
+status=$(HOME="$titlebar_home" XDG_STATE_HOME= OMARCHY_PATH="$ROOT" "$ROOT/bin/omarchy-hyprland-window-titlebars")
+[[ $status == off ]] || fail "an empty XDG_STATE_HOME still reads the titlebar flag under the home directory" "$status"
+rm -f "$titlebar_home/.local/state/omarchy/toggles/hypr/window-no-titlebars.lua"
+status=$(HOME="$titlebar_home" XDG_STATE_HOME= OMARCHY_PATH="$ROOT" "$ROOT/bin/omarchy-hyprland-window-titlebars")
+[[ $status == on ]] || fail "a missing titlebar flag reads as on when XDG_STATE_HOME is empty" "$status"
+rm -rf "$titlebar_home"
+pass "an empty XDG_STATE_HOME keeps the titlebar flag under the home directory"

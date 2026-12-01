@@ -82,6 +82,10 @@ Item {
   property string keybindingsRaw: ""
   property var keybindingsEntries: []
   property var keybindingsOptions: []
+  property var keybindingsStackedOptions: []
+  // The keybindings card asks for 800; on a screen that can't give it, the
+  // padded chord column alone fills the row and every action elides away.
+  readonly property bool keybindingsStacked: panel.width - Style.gapsOut * 2 < Style.space(800)
   property bool keybindingsLoaded: false
   property bool keybindingsRefreshPending: false
   property var displayRows: []
@@ -330,7 +334,7 @@ Item {
     root.items = mergedMenu.items
     root.itemOrder = mergedMenu.itemOrder
     root.rowsLoaded = true
-    if (!skipGuards && root.defaultMenuSettled && root.userMenuSettled) root.evaluateGuards()
+    if (!skipGuards && root.defaultMenuSettled && root.userMenuSettled) root.requestGuardEvaluation()
     if (root.opened) {
       root.rebuildDisplay()
       if (!root.dmenuActive) {
@@ -407,33 +411,8 @@ Item {
     var appRows = []
     for (var j = 0; j < rows.length; j++) {
       var entry = rows[j].entry
-      var appId = String(entry.id || "")
-      if (!appId) continue
-      var subtext = root.appLibrary.entrySubtext(entry)
-      var aliases = subtext ? [subtext] : []
-      try {
-        if (entry.keywords && typeof entry.keywords.join === "function") aliases = aliases.concat(entry.keywords)
-      } catch (e) { }
-      appRows.push({
-        id: "apps." + appId,
-        parent: "apps",
-        kind: "app",
-        icon: "",
-        appIcon: String(entry.icon || ""),
-        appId: appId,
-        label: root.appLibrary.entryName(entry),
-        title: "",
-        target: "",
-        description: subtext,
-        action: "",
-        provider: "",
-        aliases: aliases,
-        searchTerms: [],
-        when: "",
-        checked: "",
-        disabled: "",
-        order: 0
-      })
+      var row = MenuModel.appRow(entry, root.appLibrary.entryName(entry), root.appLibrary.entrySubtext(entry))
+      if (row) appRows.push(row)
     }
 
     var merged = MenuModel.mergeAppRows(root.items, root.itemOrder, appRows)
@@ -767,7 +746,7 @@ Item {
       for (var i = 0; i < root.itemOrder.length; i++) {
         var entry = root.item(root.itemOrder[i])
         if (!entry || entry.id === "root") continue
-        if (!root.isDescendantOf(entry.id, active)) continue
+        if (!MenuModel.inSearchScope(root.items, entry.id, active)) continue
         if (!root.matchesQuery(entry, query)) continue
 
         var detail = root.parentPathFor(entry.id)
@@ -1089,12 +1068,22 @@ Item {
     keybindingsProc.running = true
   }
 
+  function keybindingsDisplayOptions() {
+    return root.keybindingsStacked ? root.keybindingsStackedOptions : root.keybindingsOptions
+  }
+
+  onKeybindingsStackedChanged: {
+    if (!root.opened || root.mode !== "keybindings") return
+    root.dmenuOptions = root.keybindingsDisplayOptions()
+    root.rebuildDisplay()
+  }
+
   function openKeybindings() {
     altHeld = false
     requestSerial += 1
     mode = "keybindings"
     dmenuPrompt = root.keybindingsTitle()
-    dmenuOptions = root.keybindingsOptions
+    dmenuOptions = root.keybindingsDisplayOptions()
     dmenuMultiple = false
     dmenuOnChange = []
     dmenuChangeKey = ""
@@ -1274,13 +1263,14 @@ Item {
           root.keybindingsRaw = keybindingsProc.collected
           root.keybindingsEntries = parsed.entries
           root.keybindingsOptions = parsed.options
+          root.keybindingsStackedOptions = parsed.stackedOptions
           root.keybindingsLoaded = true
           if (root.opened && root.mode === "keybindings") {
             if (firstLoad) {
               panel.cardTop = -1
               panel.maxRowsHeight = -1
             }
-            root.dmenuOptions = root.keybindingsOptions
+            root.dmenuOptions = root.keybindingsDisplayOptions()
             root.rebuildDisplay()
           }
         } else if (firstLoad) {
@@ -1306,13 +1296,27 @@ Item {
     onTriggered: root.refreshKeybindings()
   }
 
+  // Only an actually changed layout event (or a reload) needs the keybindings
+  // list refreshed: fcitx5's virtual keyboard reports the same layout on every
+  // focus change, and each redundant report restarted the scan, which runs the
+  // user's configuration live (#20858).
+  property string keybindingsLastLayoutEvent: ""
+
   Connections {
     target: Hyprland
     function onRawEvent(event) {
       if (!event || !event.name) return
       var name = String(event.name)
-      if (name === "configreloaded" || name.indexOf("activelayout") !== -1)
+      if (name === "configreloaded") {
         keybindingsRefreshTimer.restart()
+        return
+      }
+      if (name.indexOf("activelayout") !== -1) {
+        var layoutEvent = name + "\t" + String(event.data || "")
+        if (layoutEvent === root.keybindingsLastLayoutEvent) return
+        root.keybindingsLastLayoutEvent = layoutEvent
+        keybindingsRefreshTimer.restart()
+      }
     }
   }
 
@@ -1341,7 +1345,7 @@ Item {
     printErrors: false
     onLoaded: { root.defaultMenuItems = MenuModel.keepMenuRows(root.defaultMenuItems, text(), true); root.defaultMenuSettled = true; root.rebuildItemsFromSources() }
     // A user file that loaded first held its evaluation for this one.
-    onLoadFailed: { root.defaultMenuSettled = true; if (root.userMenuSettled) root.evaluateGuards() }
+    onLoadFailed: { root.defaultMenuSettled = true; if (root.userMenuSettled) root.requestGuardEvaluation() }
     onFileChanged: reload()
   }
 
@@ -1381,13 +1385,23 @@ Item {
   //
   // `when:` (visibility) and `checked:` (✓ marker) are bash expressions the
   // shell wasn't allowed to evaluate before the perf rewrite. Now the shell
-  // batches them into one bash subprocess per (re)load so the open path
-  // never has to wait on them.
+  // batches them into one bash subprocess per open (or reload while open) so
+  // the open path never has to wait on them.
 
   property var whenResults: ({})       // id → true|false (allow visibility)
   property var checkedResults: ({})    // id → true|false (show ✓)
   property var disabledResults: ({})   // id → true|false (dim, skip cursor)
   property bool guardsPending: false
+  property bool guardsDirty: false
+
+  // Evaluating guards spawns external processes (pacman, systemctl, flatpak).
+  // Defer while the menu is closed or showing dmenu/keybindings so file-watch
+  // reloads during a package upgrade do not launch them mid-extraction; the
+  // next menu open evaluates the full batch.
+  function requestGuardEvaluation() {
+    if (root.opened && !root.dmenuActive) root.evaluateGuards()
+    else root.guardsDirty = true
+  }
 
   function evaluateGuards() {
     // Process ignores a command change while it is running, and `collected`
@@ -1401,6 +1415,7 @@ Item {
       return
     }
     root.guardsPending = false
+    root.guardsDirty = false
 
     var script = MenuModel.guardScript(root.items)
     if (!script) {
@@ -1426,7 +1441,10 @@ Item {
       // Keep the last complete set rather than let a half-read one through.
       // A signal leaves the exit code at 0, so the status is what tells us.
       if (exitCode !== 0 || exitStatus !== 0) {
-        if (root.guardsPending) Qt.callLater(function() { root.evaluateGuards() })
+        if (root.guardsPending) {
+          root.guardsPending = false
+          Qt.callLater(function() { root.requestGuardEvaluation() })
+        }
         return
       }
 
@@ -1455,7 +1473,10 @@ Item {
       if (root.opened) root.rebuildDisplay()
       // Run the evaluation that had to stand aside. Deferred by a turn so the
       // process is settled before its command is set again.
-      if (root.guardsPending) Qt.callLater(function() { root.evaluateGuards() })
+      if (root.guardsPending) {
+        root.guardsPending = false
+        Qt.callLater(function() { root.requestGuardEvaluation() })
+      }
     }
   }
   OverlayWindow {
