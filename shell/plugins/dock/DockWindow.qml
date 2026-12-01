@@ -25,7 +25,17 @@ PanelWindow {
 
   readonly property string position: dock ? dock.position : "bottom"
   readonly property bool vertical: dock ? dock.vertical : false
-  readonly property var monitor: Hyprland.monitorFor(screen)
+  // Look up by name on Hyprland.monitors.values rather than Hyprland.monitorFor(screen):
+  // monitorFor is a non-reactive method that returns null if a reconnected Wayland
+  // output appears before Hyprland's monitoradded IPC event, leaving shown false.
+  readonly property var monitor: {
+    var monitors = Hyprland.monitors.values
+    if (!screen || !screen.name) return null
+    for (var i = 0; i < monitors.length; i++) {
+      if (monitors[i].name === screen.name) return monitors[i]
+    }
+    return null
+  }
   readonly property var workspace: monitor ? monitor.activeWorkspace : null
   readonly property int workspaceId: workspace ? workspace.id : -1
   // The most fullscreen window on the workspace, as Hyprland counts it: 1 is
@@ -76,10 +86,22 @@ PanelWindow {
   readonly property bool contentShown: shown && !tucked
 
   readonly property int gap: Style.spacing.xs
-  readonly property int iconSize: Math.round(36 * Style.fontScale)
+  // A screen edge too short for every slot at full size shrinks the icons
+  // and their insets together, so the first and last apps stay on screen.
+  // The window spans its edge less whatever the bar reserves on it, and only
+  // its depth follows the slots, so its length is the room the dock has.
+  readonly property int edgeRoom: (vertical ? height : width) - Style.gapsOut * 2
+  readonly property int baseIconSize: Math.round(36 * Style.fontScale)
+  readonly property int slotPitch: baseIconSize + Style.spacing.md * 2
+  // A zero pitch (no icon size and no inset) must not divide. A short edge
+  // shrinks the icons, and never grows them past full size.
+  readonly property real fitScale: edgeRoom > 0 && slotPitch > 0
+    ? Math.min(1, edgeRoom / ((appRepeater.count + 1) * slotPitch))
+    : 1
+  readonly property int iconSize: Math.max(1, Math.floor(baseIconSize * fitScale))
   // Each app has a square slot with its icon in the middle, and the slots run
   // straight to the edge of the dock.
-  readonly property int iconInset: Style.spacing.md
+  readonly property int iconInset: Math.floor(Style.spacing.md * fitScale)
   readonly property int slotSize: iconSize + iconInset * 2
   // An app that is starting pulses down to this.
   readonly property real pulseOpacity: 0.7

@@ -287,7 +287,22 @@ Item {
   }
 
   function openApps() {
+    if (root.shell && typeof root.shell.hide === "function")
+      root.shell.hide("omarchy.menu")
     appGrid.open()
+  }
+
+  function closeApps() {
+    appGrid.close()
+  }
+
+  function isAppsOpen() {
+    return appGrid.opened
+  }
+
+  function toggleApps() {
+    if (appGrid.opened) appGrid.close()
+    else root.openApps()
   }
 
   readonly property var pinnedKeys: root.pendingPins || DockModel.pinnedIds(root.dockConfig, root.defaultDockConfig)
@@ -407,6 +422,18 @@ Item {
     onExited: Qt.callLater(root.readNextMode)
   }
 
+  // Hyprland.monitors and activeWorkspace can stay stale after single-monitor
+  // FALLBACK churn; a single deferred refresh once the event burst settles
+  // ensures they are current.
+  Timer {
+    id: monitorSyncTimer
+    interval: 250
+    onTriggered: {
+      Hyprland.refreshMonitors()
+      Hyprland.refreshWorkspaces()
+    }
+  }
+
   Connections {
     target: Hyprland
     function onRawEvent(event) {
@@ -417,6 +444,8 @@ Item {
       else if (name === "fullscreen") {
         Hyprland.refreshWorkspaces()
         Hyprland.refreshToplevels()
+      } else if (name === "monitoradded" || name === "monitorremoved") {
+        monitorSyncTimer.restart()
       }
     }
   }
@@ -426,7 +455,7 @@ Item {
 
     // The layout commands call this after changing a workspace's mode.
     function refresh(): void { root.refresh() }
-    function apps(): void { appGrid.toggle() }
+    function apps(): void { root.toggleApps() }
   }
 
   // An app dragged out of the app grid: the grid holds the pointer and
@@ -458,9 +487,18 @@ Item {
     for (var i = 0; i < windows.length; i++) windows[i].endExternalDrag()
   }
 
+  property string realScreenKey: ""
+  readonly property var realScreens: DockModel.realScreens(Quickshell.screens)
+  onRealScreensChanged: {
+    var key = realScreens.map(function(s) { return s.name }).join(",")
+    if (key === realScreenKey) return
+    realScreenKey = key
+    if (realScreens.length > 0) monitorSyncTimer.restart()
+  }
+
   Variants {
     id: docks
-    model: Quickshell.screens
+    model: root.realScreens
 
     delegate: Component {
       DockWindow {

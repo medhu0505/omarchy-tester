@@ -13,6 +13,7 @@ BarWidget {
   moduleName: "omarchy.tray"
 
   property bool expanded: false
+  property bool pointerOverDrawer: false
   property bool managePopupOpen: false
   property bool trayMenuOpen: false
   property var activeTrayItem: null
@@ -61,6 +62,29 @@ BarWidget {
   // The edge the tray section's widgets grow from: the one the pinned icons
   // keep to, beside which the section opens.
   readonly property string sectionEdge: fixedAtStart ? "start" : "end"
+
+  Timer {
+    id: collapseTimer
+    interval: 1000
+    onTriggered: if (!root.holdOpen && !root.pointerOverDrawer) root.expanded = false
+  }
+
+  function trayHoverChanged(hovered) {
+    pointerOverDrawer = hovered
+    if (hovered) {
+      collapseTimer.stop()
+      expanded = true
+    } else if (holdOpen) {
+      collapseTimer.stop()
+    } else {
+      collapseTimer.restart()
+    }
+  }
+
+  onHoldOpenChanged: {
+    if (holdOpen) collapseTimer.stop()
+    else if (!pointerOverDrawer) collapseTimer.restart()
+  }
 
   // Submenu drill-down state. QsMenuEntry.display() renders a *platform* menu,
   // which Quickshell refuses unless the shell root sets `//@ pragma
@@ -118,6 +142,12 @@ BarWidget {
     var openers = submenuStack
     submenuStack = []
     for (var i = openers.length - 1; i >= 0; i--) openers[i].opener.destroy()
+    // A closed menu must not stay loaded: release the tray item so
+    // trayMenuOpener stops subscribing to its menu, or every LayoutUpdated on
+    // a hidden menu triggers a full recursive GetLayout. Called on popup
+    // fully closed (and before assigning a new item in openTrayMenu, where
+    // this clear is then overwritten).
+    activeTrayItem = null
   }
 
   function enterSubmenu(entry, title) {
@@ -314,7 +344,7 @@ BarWidget {
         visible: root.hasDrawer
 
         HoverHandler {
-          onHoveredChanged: root.expanded = hovered
+          onHoveredChanged: root.trayHoverChanged(hovered)
         }
 
         BarIconButton {
@@ -404,7 +434,7 @@ BarWidget {
         visible: root.hasDrawer
 
         HoverHandler {
-          onHoveredChanged: root.expanded = hovered
+          onHoveredChanged: root.trayHoverChanged(hovered)
         }
 
         BarIconButton {
@@ -652,7 +682,13 @@ BarWidget {
     // flash, and a resize/reposition if the two have different geometry. Wait
     // for the fade to actually finish. Switching to a different tray item
     // still resets immediately, from openTrayMenu() itself.
-    onVisibleChanged: if (!visible) root.resetTrayMenu()
+    onVisibleChanged: {
+      if (!visible && !root.trayMenuOpen) {
+        root.resetTrayMenu()
+        // Release the root opener too, so closed menus stop fetching layout updates.
+        root.activeTrayItem = null
+      }
+    }
     padding: Style.space(8)
     borderColor: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.45)
     contentWidth: trayMenuPopup.fittedContentWidth(Style.space(232))
