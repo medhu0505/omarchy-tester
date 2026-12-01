@@ -90,6 +90,9 @@
   "appearance.icons": {
     "label": "Icons"
   },
+  "appearance.screensaver": {
+    "label": "Screensaver"
+  },
   "appearance.top-bar": {
     "label": "Menu Bar"
   },
@@ -708,6 +711,9 @@
   "install.style.icons": {
     "label": "Icons"
   },
+  "install.style.screensaver": {
+    "label": "Screensaver"
+  },
   "install.style.font": {
     "label": "Font"
   },
@@ -1102,6 +1108,9 @@
   "remove.icons": {
     "label": "Icons"
   },
+  "remove.screensaver": {
+    "label": "Screensaver"
+  },
   "remove.gaming": {
     "label": "Gaming",
     "title": "Remove"
@@ -1418,6 +1427,9 @@
   },
   "update.games": {
     "label": "Game Vibes Games"
+  },
+  "update.screensavers": {
+    "label": "Screensavers"
   },
   "update.process": {
     "label": "Process",
