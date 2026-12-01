@@ -50,10 +50,15 @@ Item {
   property int launchToplevelCount: 0
   property var launchActiveToplevel: null
   // True while the launch OSD is on screen. It outlives the launch that opened
-  // it: closeLaunchFeedback() normally takes it down, and its own duration
-  // (the rest of launchTimeout) dismisses it if a show lands after that close.
+  // it. closeLaunchFeedback() waits if the show call is still in flight, and
+  // the toast's own duration is the rest of the launch timeout, so a show
+  // that lands after that close still expires instead of sticking.
   property bool launchOsdOpen: false
+  property bool launchOsdShowPending: false
+  property bool launchOsdCloseQueued: false
+  property int launchCloseSerial: 0
   property string launchOsdMessage: ""
+  property string launchName: ""
 
   // Emitted whenever the visible application set may have changed: desktop
   // entries appeared or vanished, or the hidden-entry filters reloaded.
@@ -280,12 +285,23 @@ Item {
   }
 
   function beginLaunchFeedback(name) {
+    var sameApp = String(name || "") === root.launchName
+    root.launchName = String(name || "")
     root.launchSerial++
     root.launchToplevelCount = root.toplevelCount()
     root.launchActiveToplevel = ToplevelManager.activeToplevel
     root.launchOsdMessage = name ? I18n.t("appLibrary.launching").arg(String(name)) : I18n.t("appLibrary.launchingApp")
     launchDelay.restart()
-    launchTimeout.restart()
+    // A retriggered launch of the same app keeps the original safety-net
+    // window; a different app gets a fresh 15s one.
+    if (!launchTimeout.running || !sameApp) launchTimeout.restart()
+  }
+
+  function showLaunchOsd() {
+    root.launchOsdOpen = true
+    root.launchOsdShowPending = true
+    launchOsdShow.command = ["omarchy-shell", "osd", "show", JSON.stringify({ icon: "󱓞", message: root.launchOsdMessage, duration: launchTimeout.interval, launch: root.launchSerial })]
+    launchOsdShow.running = true
   }
 
   function closeLaunchFeedback(serial) {
@@ -293,7 +309,12 @@ Item {
     launchDelay.stop()
     launchTimeout.stop()
     if (root.launchOsdOpen) {
-      if (root.shell) root.shell.hide("omarchy.osd")
+      // The show rides its own process. A close that waits for it, and a
+      // serial on the show, both have to land or a late show opens with no
+      // hide. closeLaunch drops a show for a launch that already closed.
+      root.launchCloseSerial = serial
+      if (root.launchOsdShowPending) root.launchOsdCloseQueued = true
+      else Quickshell.execDetached(["omarchy-shell", "osd", "closeLaunch", String(serial)])
       root.launchOsdOpen = false
     }
   }
@@ -424,9 +445,7 @@ Item {
     interval: 2000
     onTriggered: {
       if (root.toplevelCount() > root.launchToplevelCount || ToplevelManager.activeToplevel !== root.launchActiveToplevel) return
-      if (!root.shell) return
-      root.launchOsdOpen = true
-      root.shell.summon("omarchy.osd", JSON.stringify({ icon: "󱓞", message: root.launchOsdMessage, duration: launchTimeout.interval - launchDelay.interval }))
+      root.showLaunchOsd()
     }
   }
 
@@ -434,6 +453,19 @@ Item {
     id: launchTimeout
     interval: 15000
     onTriggered: root.closeLaunchFeedback(root.launchSerial)
+  }
+
+  // Show and close are separate omarchy-shell calls. Close waits for show to
+  // finish, so a close cannot reach the OSD first and leave it open forever.
+  // launchOsdShowPending covers the gap before `running` turns true.
+  Process {
+    id: launchOsdShow
+    onExited: {
+      root.launchOsdShowPending = false
+      if (!root.launchOsdCloseQueued) return
+      root.launchOsdCloseQueued = false
+      Quickshell.execDetached(["omarchy-shell", "osd", "closeLaunch", String(root.launchCloseSerial)])
+    }
   }
 
   Connections {
