@@ -227,6 +227,8 @@ for (const body of ['Your verification code is 938271', 'Your code is 938 271', 
   assert.equal(snap({ appName: 'Slack', desktopEntry: 'slack' }).appIcon, 'slack')
   assert.equal(snap({ appName: 'Slack', appIcon: 'slack-tray', desktopEntry: 'slack' }).appIcon, 'slack-tray')
   assert.equal(snap({ appName: 'Google Chrome', desktopEntry: '/tmp/.org.chromium.Chromium.x/google-chrome' }).appIcon, '')
+  // A path in app_icon (Chromium's temp logo) is no icon name: the hint still names the app.
+  assert.equal(snap({ appName: 'Brave', appIcon: 'file:///tmp/logo.png', desktopEntry: 'brave-browser' }).appIcon, 'brave-browser')
 }
 
 { // Icon names: a site by its own names first and its browser last, never fetched.
@@ -287,11 +289,25 @@ for (const body of ['Your verification code is 938271', 'Your code is 938 271', 
     [{ app: 'Google', urgency: 1, code: '482913' }, false, true, ''],
     [{ app: 'Slack', urgency: 1 }, true, true, 'silenced'],
   ]) assert.equal(Delivery.quietReason(row, dnd, fullscreen), expected, JSON.stringify([row, dnd, fullscreen]))
+  // A browser relaying a web push claims critical with no expiry; for how long
+  // the card stays that counts as normal. A sender's own critical waits.
+  for (const [app, urgency, stays] of [
+    ['Chromium', 2, 1], ['chromium', 2, 1], ['Google Chrome', 2, 1], ['Firefox', 2, 1],
+    ['Mozilla Firefox', 2, 1], ['Brave', 2, 1], ['Brave Origin', 2, 1], ['Microsoft Edge', 2, 1],
+    ['Vivaldi', 2, 1], ['Zen Browser', 2, 1], ['Helium', 2, 1], ['Opera', 2, 1],
+    ['LibreWolf', 2, 1], ['Ardia', 2, 1],
+    ['Slack', 2, 2], ['notify-send', 2, 2], ['omarchy-action', 2, 2], [undefined, 2, 2],
+    ['Google Chrome', 1, 1], ['Google Chrome', 0, 0],
+  ]) assert.equal(Delivery.expiryUrgency(app === undefined ? {} : { app }, urgency), stays, JSON.stringify([app, urgency]))
   // The number keys count buttons in the order the card draws them: codes, --action, the sender's.
   const deeds = Delivery.deeds({ codes: '482913 771204', execActions: JSON.stringify([{ label: 'Edit', argv: ['omasnap'] }]) },
                                [{ id: 'join', text: 'Join call' }])
   assert.equal(JSON.stringify(Array.from(deeds, d => d.kind + ':' + d.value)), JSON.stringify(['code:482913', 'code:771204', 'exec:0', 'action:join']))
   assert.equal(Delivery.deeds({}, []).length, 0)
+  // A card with buttons opens its text at once: hover growing it would walk the buttons out from under the pointer.
+  for (const [state, open] of [[{ buttons: 1 }, true], [{ buttons: 0 }, false], [{ hovered: true }, false],
+                               [{ hovered: true, sole: true }, true], [{ expanded: true }, true]])
+    assert.equal(Delivery.bodyOpen(state), open, JSON.stringify(state))
   for (const [row, ephemeral] of [[{ app: 'notify-send' }, true], [{ app: 'omarchy-action' }, true],
                                   [{ app: 'Slack', transient: true }, true], [{ app: 'Slack' }, false]])
     assert.equal(Delivery.isEphemeral(row), ephemeral, row.app)
@@ -305,14 +321,34 @@ for (const body of ['Your verification code is 938271', 'Your code is 938 271', 
   assert.ok(!Delivery.omarchyGlyph(''))
   assert.ok(!Delivery.omarchyGlyph(''))
 
-  // The deck clears the bar only on the top and right edges it touches.
+  // Each edge reserves the bar only on that edge, including hidden bars.
   const bar = { barHidden: false, barSize: 26, barSizeFor: name => name === 'notched' ? 40 : 26 }
   assert.equal(Delivery.barThickness(bar, 'notched', 26), 40)
   assert.equal(Delivery.barThickness(bar, 'plain', 26), 26)
   assert.equal(Delivery.barThickness({ barHidden: true }, 'plain', 26), 0)
   assert.equal(Delivery.barThickness(null, 'plain', 28), 28)
   for (const [position, thickness, top, right] of [['top', 26, 36, 10], ['right', 40, 10, 50], ['bottom', 26, 10, 10], ['left', 26, 10, 10]])
-    assert.deepEqual({ ...Delivery.deckMargins(position, thickness, 10) }, { top, right }, position)
+    assert.deepEqual({ ...Delivery.deckMargins(position, thickness, 10) },
+      { top, right, bottom: position === 'bottom' ? thickness + 10 : 10,
+        left: position === 'left' ? thickness + 10 : 10 }, position)
+  // Mirror a changing-height card at draw time: its bottom stays pinned even
+  // while the deck resizes, and negative arrival offsets enter from below.
+  for (const [height, deckHeight] of [[58, 58], [100, 240], [150, 300]]) {
+    assert.equal(Delivery.cardY(0, height, deckHeight, true) + height, deckHeight)
+    assert.equal(Delivery.cardY(-24, height, deckHeight, true) + height, deckHeight + 24)
+    assert.equal(Delivery.cardY(80, height, deckHeight, false), 80)
+  }
+}
+
+// -------------------------------------------------------------------- layout
+{ // Cards read fronts() to show their buttons; it must agree with compute().
+  const rows = [['a1', 'A'], ['b1', 'B'], ['a2', 'A'], ['c1', 'C'], ['b2', 'B'], ['a3', 'A']]
+    .map(([key, app]) => ({ key, app }))
+  for (const opts of [{}, { expanded: true }, { expanded: true, openDeck: 'B' }]) {
+    const placed = Layout.compute(rows, opts).placements
+    const front = Object.keys(placed).filter(key => placed[key].front)
+    assert.deepEqual(Object.keys(Layout.fronts(rows)), front, JSON.stringify(opts))
+  }
 }
 
 // --------------------------------------------------- Service.qml functions
@@ -360,6 +396,19 @@ function runIn(scope, ...names) {
   assert.equal(scope.entryIcon('late'), '')
 }
 
+{ // Arrow keys follow screen direction; Tab still walks newest-first.
+  const Qt = { Key_Down: 1, Key_Up: 2, Key_J: 3, Key_K: 4, Key_Tab: 5, Key_Backtab: 6 }
+  for (const growUp of [false, true]) {
+    const steps = []
+    const s = runIn({ Qt, growUp, keyboardMode: true, keyboardKey: '', keyboardIdle: { restart() {} },
+      moveSelection: step => steps.push(step) }, 'keyboardPressed')
+    for (const key of [Qt.Key_Down, Qt.Key_Up, Qt.Key_J, Qt.Key_K, Qt.Key_Tab, Qt.Key_Backtab])
+      assert.equal(s.keyboardPressed(key, ''), true)
+    const down = growUp ? -1 : 1
+    assert.deepEqual(steps, [down, -down, down, -down, 1, -1])
+  }
+}
+
 { // Hostile compositor metadata must not become Lua; only a hex address dispatches.
   const calls = [], s = runIn({ Hyprland: { dispatch: x => calls.push(x) } }, 'focusWindow')
   s.focusWindow({ wmClass: 'x\\"}); os.execute("bad") --' })
@@ -381,11 +430,33 @@ function runIn(scope, ...names) {
   assert.equal(at('Notes Desktop'), undefined)
 }
 
+{ // Chromium's main window and web apps share the notification sender PID.
+  const calls = []
+  const row = { source: 'web.whatsapp.com', senderPid: 42, app: 'Chromium' }
+  const windows = ['chromium', 'chrome-web.whatsapp.com__-Default'].map((c, i) => ({
+    lastIpcObject: { class: c, title: '', address: '0x' + (i + 1), pid: 42, focusHistoryID: i }
+  }))
+  const s = runIn({
+    Hyprland: { toplevels: { values: windows }, dispatch: x => calls.push(x) },
+    Security: S, Markup: M, rowIndexFor: () => 0, toasts: { get: () => row },
+    invokeSenderAction: () => false, closeToast: () => {},
+    browserClasses: /^(chrome|chromium)/, brandsOf: () => []
+  }, 'activate', 'openWindows', 'windowForPid', 'windowForSource', 'mostRecent', 'focusWindow')
+  s.activate('web')
+  assert.match(calls.pop(), /address:0x2/, 'the matching web app wins over the shared browser PID')
+  row.source = 'unmatched.example'
+  s.activate('web')
+  assert.match(calls.pop(), /address:0x1/, 'without a matching site window, retain the PID fallback')
+  row.source = 'Chromium'
+  s.activate('native')
+  assert.match(calls.pop(), /address:0x1/, 'native notifications retain PID targeting')
+}
+
 // Admission, close and replay run for real; only the ListModel, QObject
 // signals, the deferred event loop and external effects are faked.
 const capacityFunctions = ['pinDeckDisplay', 'showsOn', 'fullscreenOn',
   'durationFor', 'liveCount', 'reserveLive', 'releaseLive',
-  'nextKey', 'rowIndexFor', 'keyForOriginal', 'keyForDuplicate', 'handleNotification', 'watchNotification', 'showRow', 'release', 'closeToast',
+  'nextKey', 'rowIndexFor', 'keyForOriginal', 'keyForDuplicate', 'floodSummaryKey', 'noteFlood', 'handleNotification', 'watchNotification', 'showRow', 'release', 'closeToast',
   'closeToasts', 'unmarkLeaving', 'finishDeparted', 'newestLive', 'finishLeaving', 'finishClose', 'clearAll', 'dismissNewest', 'releaseHeld', 'restoreRows', 'actionsOf', 'senderActions', 'dismissOne',
   'deedsFor', 'runDeed', 'invokeAction', 'invokeSenderAction', 'actOnNewest', 'act', 'clickable', 'activate', 'openWindows', 'windowForPid', 'focusWindow',
   'storePut', 'storeClose', 'storeDrop', 'storeRecord', 'saveSoon', 'loadLive']
@@ -400,6 +471,7 @@ function newCapacityScope() {
   const later = []
   const s = {
     toasts, refs: {}, refsRevision: 0, keySeed: 0, liveKeys: Object.create(null),
+    floodBuckets: {}, floodCounts: {}, floodBurst: 0, floodRefillMs: 3000,
     maxLiveNotifications: 100, heights: {}, widths: {}, fresh: {}, leaving: {}, departures: {}, layoutRevision: 0,
     arriving: '', jumping: false, travel: 24, arriveDuration: 250, leaveDuration: 200, placements: {},
     notificationWidth: 380,
@@ -415,13 +487,15 @@ function newCapacityScope() {
     Quickshell: { screens: [] }, Hyprland: { monitorFor: screen => screen.monitor },
     lowDuration: 5000, normalDuration: 8000, maxDuration: 30000,
     Security: S, Delivery, Store, Markup: M,
+    I18n: { tn: (key, count) => ({ arg: n => key + ':' + n }), formatNumber: n => String(n) },
     NotificationUrgency: { Critical: 2, Normal: 1, Low: 0 },
     Qt: { callLater: f => later.push(f),
       md5: value => require('node:crypto').createHash('md5').update(value).digest('hex') },
     Style: { space: n => n, duration: n => n },
     departureDeadline: { running: false, start() {}, restart() {} },
     holding: () => s.pointerHolding === true,
-    snapshot: () => ({}), deckHeight: 0, retarget: () => {}, land: () => {}, layout: { placements: {} },
+    playArrivalSound: () => {},
+    snapshot: () => ({}), deckHeight: 0, retarget: () => {}, land: () => {}, layout: { placements: {} }, layoutWith: () => ({ placements: {} }),
   }
   // Bare QML properties and service-qualified accesses are the same object.
   s.service = s
@@ -774,9 +848,10 @@ const summaries = rows => Array.from(rows, row => row.summary)
   const other = s.fakeNotification(9, 'Other app')
   other.appName = 'Other'
   s.admit(other, ...[1, 2, 3, 4, 5].map(id => s.fakeNotification(id, 'Card ' + id)))
-  Object.assign(s, { Layout, gap: 6, marginsFor: () => ({ top: 10, right: 10 }),
+  s.focusedDisplayName = 'fixture-display'
+  Object.assign(s, { Layout, gap: 6, marginsFor: () => ({ top: 10, right: 10, bottom: 10, left: 10 }),
     Quickshell: { screens: [{ name: 'fixture-display', height: 300 }] }, keyboardMode: true, keyboardRejected: {} })
-  runIn(s, 'layoutWith', 'reachable', 'moveSelection', 'keepSelectionInReach', 'keyboardOrder')
+  runIn(s, 'layoutWith', 'liveRows', 'reachable', 'moveSelection', 'keepSelectionInReach', 'keyboardOrder')
   for (const row of s.toasts.rows) s.heights[row.key] = 100
   Object.defineProperty(s, 'layout', { get: () => s.layoutWith(true, s.openDeck) })
   s.selectCard = key => { s.keyboardKey = key; s.openDeck = Layout.groupKeyFor(s.toasts.get(s.rowIndexFor(key))) }
@@ -785,6 +860,9 @@ const summaries = rows => Array.from(rows, row => row.summary)
   s.moveSelection(1)
   // 300 tall, 10 down, 6 apart: two 100-tall cards fit, the third would end at 322...
   assert.equal(summary(), 'Card 4')
+  s.marginsFor = () => ({ top: 10, bottom: 100 })
+  assert.equal(s.reachable(s.keyboardKey), false, 'a bottom bar also limits the space for expanded cards')
+  s.marginsFor = () => ({ top: 10, bottom: 10 })
   // ...so Down skips the rest of that deck for the next one, which fits once it opens.
   s.moveSelection(1)
   assert.equal(summary(), 'Other app')
@@ -980,6 +1058,30 @@ for (const holding of [false, true]) { // Silencing closes a muted update; only 
   s.drainCallLater()
   assert.equal(s.toasts.get(0).senderPid, 1234)
   assert.equal(s.toasts.count, 1)
+}
+
+{ // A browser's critical stands in for a web push whose own urgency never
+  // travels: the popup expires like a normal card, while still drawing as one.
+  const s = newCapacityScope()
+  const push = s.fakeNotification(1, 'Uploaded', 2)
+  push.appName = 'Google Chrome'
+  s.admit(push)
+  assert.equal(s.toasts.get(0).urgency, 2)
+  assert.equal(s.toasts.get(0).duration, s.normalDuration, 'a browser web push does not wait forever')
+  const own = s.fakeNotification(2, 'Backup failed', 2)
+  s.admit(own)
+  assert.equal(s.toasts.get(0).duration, 0, "the sender's own critical still waits for you")
+  assert.equal(s.toasts.get(1).duration, s.normalDuration)
+  // A restart reads the saved rows back: their urgency is unchanged, so the
+  // browser push must keep its finite lifetime (and still draw critical),
+  // not become permanent the way a plain critical read would.
+  const restart = newCapacityScope()
+  restart.loadLive(Store.serialise(s.liveEntries))
+  restart.drainCallLater()
+  assert.equal(restart.toasts.get(0).summary, 'Backup failed')
+  assert.equal(restart.toasts.get(0).duration, 0, "the sender's own critical still waits after a restart")
+  assert.equal(restart.toasts.get(1).urgency, 2, 'the restored push still draws as critical')
+  assert.equal(restart.toasts.get(1).duration, Store.RESTORE_GRACE, 'a restored browser push does not wait forever')
 }
 
 const storedRows = count => Array.from({ length: count }, (_, i) => ({ key: 'stored-' + i, summary: 'Stored ' + i }))
@@ -1327,6 +1429,582 @@ const eq = (actual, expected, message) => assert.deepEqual(plain(actual), plain(
   assert.equal(open.placements.a1.width, 220)
   assert.equal(open.placements.a2.width, 380, 'opening a deck restores each card to its own width')
   assert.equal(open.width, 450)
+}
+
+{ // Deferred card size updates: synchronous Toast size changes triggered during
+  // placements / leaving / expanded / sole updates must queue to Qt.callLater
+  // instead of reading placements or incrementing layoutRevision mid-update,
+  // while preserving instant jumps for keyboard dismissals.
+  const s = newCapacityScope()
+  Object.assign(s, {
+    Layout, gap: 6, expanded: false, openDeck: '', hoverKey: '',
+    keyboardMode: false, keyboardKey: '', pendingSizes: {}, jumpedSinceMove: false,
+    sceneRun: { running: false, restart() { s.sceneRun.running = true }, stop() { s.sceneRun.running = false } },
+    t: 1, was: {}, deckWas: 0,
+    settled() {},
+    keepSelectionInReach() {},
+  })
+  runIn(s, 'at', 'liveRows', 'layoutWith', 'snapshot', 'commit', 'retarget', 'land', 'landed', 'queueSize', 'flushSizes', 'applySizes', 'noteSize')
+  let notifyingPlacements = false, reentrantReads = 0, rev = 0, retargetCalls = 0
+  const baseRetarget = s.retarget
+  s.retarget = function(...args) { retargetCalls++; return baseRetarget.apply(this, args) }
+
+  let leavingState = {}
+  const syncToastSizes = () => {
+    const pl = s.placements
+    notifyingPlacements = true
+    try {
+      for (let i = 0; i < s.toasts.count; i++) {
+        const row = s.toasts.get(i)
+        const p = pl[row.key]
+        if (!p) continue
+        const h = (p.front || (s.expanded && s.hoverKey === row.key)) ? 93 : 58
+        const w = (s.hoverKey === row.key) ? 210 : 180
+        s.queueSize(row.key, w, h)
+      }
+    } finally {
+      notifyingPlacements = false
+    }
+  }
+  Object.defineProperty(s, 'layout', {
+    get() { return s.layoutWith(s.expanded, s.openDeck) }
+  })
+  Object.defineProperty(s, 'placements', {
+    get() {
+      if (notifyingPlacements) reentrantReads++
+      const out = {}
+      const base = s.layout.placements
+      for (const k in base) out[k] = base[k]
+      for (const k in s.leaving) if (s.departures[k]) out[k] = s.departures[k]
+      return out
+    }
+  })
+  Object.defineProperty(s, 'leaving', {
+    get() { return leavingState },
+    set(v) {
+      leavingState = v
+      syncToastSizes()
+    }
+  })
+  Object.defineProperty(s, 'layoutRevision', {
+    get() { return rev },
+    set(v) {
+      rev = v
+      if (notifyingPlacements) reentrantReads++
+    }
+  })
+  Object.defineProperty(s, 'deckHeight', { get() { return s.layout.height } })
+
+  const n1 = s.fakeNotification(1, 'First'), n2 = s.fakeNotification(2, 'Second')
+  s.admit(n1, n2)
+  const [frontKey, backKey] = s.toasts.rows.map(r => r.key)
+  s.heights[frontKey] = 93
+  s.heights[backKey] = 58
+  s.widths[frontKey] = 180
+  s.widths[backKey] = 180
+  retargetCalls = 0
+
+  // Animated close promotes backKey while leaving is notifying: must defer cleanly.
+  s.closeToast(frontKey, 'dismissed', false)
+  assert.equal(reentrantReads, 0, 'closing a toast never re-enters placements synchronously')
+  assert.equal(retargetCalls, 1, 'animated close retargets once before deferred flush')
+  s.drainCallLater()
+  assert.equal(s.heights[backKey], 93, 'deferred flush applies promoted front card height')
+  assert.equal(retargetCalls, 2, 'deferred flush commits the promoted height in one move')
+  s.finishLeaving()
+
+  // Instant keyboard dismissal promotes the next card and jumps with it, then clears the jump flag.
+  const n3 = s.fakeNotification(3, 'Third')
+  s.admit(n3)
+  const [topKey, nextKey] = s.toasts.rows.map(r => r.key)
+  s.heights[topKey] = 93
+  s.heights[nextKey] = 58
+  s.widths[topKey] = 180
+  s.widths[nextKey] = 180
+  retargetCalls = 0
+  s.closeToast(topKey, 'dismissed', true)
+  assert.equal(reentrantReads, 0, 'instant dismissal never re-enters placements synchronously')
+  s.drainCallLater()
+  assert.equal(s.heights[nextKey], 93, 'instant dismissal applies promoted card height')
+  assert.equal(s.t, 1, 'promoted card size jumps with the keyboard dismissal')
+  assert.equal(s.jumpedSinceMove, false, 'jumpedSinceMove clears after flushing')
+  assert.equal(retargetCalls, 0, 'instant dismissal does not start an animation for the promoted height')
+
+  // A jump that queues no sizes still clears jumpedSinceMove via landed(), so a later resize animates.
+  s.land()
+  s.drainCallLater()
+  assert.equal(s.jumpedSinceMove, false, 'landed() clears jumpedSinceMove even with no queued sizes')
+  s.fresh = {}
+  s.queueSize(nextKey, 210, 93)
+  s.drainCallLater()
+  assert.equal(s.widths[nextKey], 210)
+  assert.equal(retargetCalls, 1, 'subsequent size change after a jump animates instead of jumping')
+
+  // Sizes queued for a card that closes or starts leaving before flush are dropped.
+  s.queueSize(nextKey, 240, 110)
+  s.closeToast(nextKey, 'dismissed', false)
+  const beforeLeavingFlush = retargetCalls
+  s.drainCallLater()
+  assert.equal(retargetCalls, beforeLeavingFlush, 'queued size for a leaving card is dropped')
+}
+
+// --------------------------------------------------------------- flood control
+function withFloodClock(start, fn) {
+  let clock = start
+  const hadStoreDate = Object.prototype.hasOwnProperty.call(Store, 'Date')
+  const prevStoreDate = Store.Date
+  const fake = { now: () => clock }
+  Store.Date = fake
+  try {
+    return fn({
+      get now() { return clock },
+      advance(ms) { clock += ms },
+      scope() {
+        const s = newCapacityScope()
+        s.Date = fake
+        s.floodBurst = 10
+        return s
+      },
+    })
+  } finally {
+    if (hadStoreDate) Store.Date = prevStoreDate
+    else delete Store.Date
+  }
+}
+
+function newFloodedState(clk) {
+  const s = clk.scope()
+  const fakes = Array.from({ length: 13 }, (_, i) => s.fakeNotification(i + 1, 'Flood ' + (i + 1)))
+  s.admit(...fakes)
+  return { s, fakes }
+}
+
+{ // 1. floodAdmit worked sequence, clock going back, burst 1, and prune
+  const b = {}
+  const seq = []
+  for (let i = 0; i < 12; i++) seq.push(Delivery.floodAdmit(b, 'k', 0, 10, 3000))
+  for (const t of [2999, 3000, 5999, 6000, 6000, 36000]) seq.push(Delivery.floodAdmit(b, 'k', t, 10, 3000))
+  assert.deepEqual(seq, [true, true, true, true, true, true, true, true, true, true, false, false, false, true, false, true, false, true])
+  assert.deepEqual(plain(b), { k: { tokens: 9, at: 36000 } })
+
+  const back = { k: { tokens: 0, at: 5000 } }
+  assert.equal(Delivery.floodAdmit(back, 'k', 1000, 10, 3000), false)
+  assert.deepEqual(plain(back), { k: { tokens: 0, at: 1000 } })
+
+  const one = {}
+  assert.equal(Delivery.floodAdmit(one, 'k', 0, 1, 3000), true)
+  assert.deepEqual(plain(one), { k: { tokens: 0, at: 0 } })
+  assert.equal(Delivery.floodAdmit(one, 'k', 0, 1, 3000), false)
+  assert.deepEqual(plain(one), { k: { tokens: 0, at: 0 } })
+  assert.equal(Delivery.floodAdmit(one, 'k', 2999, 1, 3000), false)
+  assert.deepEqual(plain(one), { k: { tokens: 0, at: 0 } })
+  assert.equal(Delivery.floodAdmit(one, 'k', 3000, 1, 3000), true)
+  assert.deepEqual(plain(one), { k: { tokens: 0, at: 3000 } })
+
+  const pruned = { a: { tokens: 0, at: 0 }, b: { tokens: 9, at: 0 } }
+  assert.equal(Delivery.floodAdmit(pruned, 'c', 3000, 10, 3000), true)
+  assert.deepEqual(plain(pruned), { a: { tokens: 0, at: 0 }, c: { tokens: 9, at: 3000 } })
+}
+
+{ // 2. floodAdmit off
+  for (const [buckets, now, burst, refillMs] of [
+    [{}, 0, 0, 3000],
+    [{}, 0, 10, 0],
+    [{}, NaN, 10, 3000],
+    [null, 0, 10, 3000],
+  ]) {
+    for (let i = 0; i < 20; i++) assert.equal(Delivery.floodAdmit(buckets, 'k', now, burst, refillMs), true)
+    if (buckets !== null) assert.deepEqual(plain(buckets), {})
+  }
+}
+
+{ // 3. floodKey
+  for (const [input, expected] of [
+    [null, 'normal\n\n'],
+    [undefined, 'normal\n\n'],
+    [{}, 'normal\n\n'],
+    [{ app: '   ', source: '\t' }, 'normal\n\n'],
+    [{ app: ' Slack ', source: 'Slack', urgency: 1 }, 'normal\nslack\nslack'],
+    [{ app: 'slack', source: 'slack', urgency: 2 }, 'critical\nslack\nslack'],
+    [{ app: 'Google Chrome', source: 'app.slack.com' }, 'normal\ngoogle chrome\napp.slack.com'],
+    [{ app: 'Google Chrome', source: '  Mail.Google.COM ' }, 'normal\ngoogle chrome\nmail.google.com'],
+    [{ app: 'a', source: 'b' }, 'normal\na\nb'],
+    [{ app: 'b', source: 'a' }, 'normal\nb\na'],
+  ]) assert.equal(Delivery.floodKey(input), expected, JSON.stringify(input))
+  assert.notEqual(Delivery.floodKey({ app: 'a', source: 'b' }), Delivery.floodKey({ app: 'b', source: 'a' }))
+}
+
+{ // 4. Excess is held back
+  withFloodClock(1700000000000, clk => {
+    const { s, fakes } = newFloodedState(clk)
+    assert.equal(s.toasts.count, 11)
+    const admittedRow = s.toasts.rows.find(r => r.summary === 'Flood 1')
+    assert.ok(admittedRow)
+    const summaryKey = s.floodSummaryKey({ app: 'Fixture', source: admittedRow.source, urgency: 1 })
+    const summaryRows = s.toasts.rows.filter(r => r.key === summaryKey)
+    assert.equal(summaryRows.length, 1)
+    assert.equal(summaryRows[0].summary, 'notifications.flooded:3')
+    assert.equal(admittedRow.ts, clk.now / 1000)
+    assert.equal(summaryRows[0].ts, clk.now / 1000)
+    for (const f of fakes.slice(0, 10)) {
+      assert.equal(f.tracked, true)
+      assert.equal(f.dismissals, 0)
+    }
+    for (const f of fakes.slice(10)) assert.equal(f.closeAttempts, 1)
+    const flooded = s.historyEntries.filter(e => e.closed_reason === 'flooded')
+    assert.equal(flooded.length, 3)
+    eq(flooded.map(e => e.summary), ['Flood 13', 'Flood 12', 'Flood 11'])
+    assert.equal(s.liveEntries.length, 10)
+    assert.ok(s.liveEntries.every(e => e.key !== summaryKey))
+    eq(s.liveEntries.map(e => e.summary), fakes.slice(0, 10).map(f => f.summary))
+  })
+}
+
+{ // 5. Per sender and per site
+  withFloodClock(1700000000000, clk => {
+    const { s } = newFloodedState(clk)
+    const other = s.fakeNotification(20, 'From other')
+    other.appName = 'Other'
+    s.admit(other)
+    assert.equal(s.toasts.count, 12)
+    assert.equal(other.tracked, true)
+    assert.ok(s.toasts.rows.some(r => r.summary === 'From other'))
+    assert.equal(s.historyEntries.length, 3)
+
+    const web = clk.scope()
+    const siteFake = (id, site, summary) => Object.assign(web.fakeNotification(id, summary), {
+      appName: 'Google Chrome',
+      body: '<a href="https://' + site + '/">' + site + '</a>\n\nMessage ' + id,
+    })
+    web.admit(...Array.from({ length: 11 }, (_, i) => siteFake(i + 1, 'app.slack.com', 'Slack ' + (i + 1))))
+    assert.equal(web.toasts.count, 11)
+    const slackSummaryKey = web.floodSummaryKey({ app: 'Google Chrome', source: 'app.slack.com', urgency: 1 })
+    assert.equal(web.toasts.rows.find(r => r.key === slackSummaryKey).summary, 'notifications.flooded:1')
+    assert.equal(web.historyEntries.filter(e => e.closed_reason === 'flooded').length, 1)
+
+    const mail = siteFake(20, 'mail.google.com', 'Gmail 1')
+    web.admit(mail)
+    assert.equal(web.toasts.count, 12)
+    assert.equal(mail.tracked, true)
+    assert.ok(web.toasts.rows.some(r => r.summary === 'Gmail 1'))
+    assert.equal(web.historyEntries.length, 1)
+  })
+}
+
+{ // 6. Critical has its own allowance
+  withFloodClock(1700000000000, clk => {
+    const { s } = newFloodedState(clk)
+    const normSummaryKey = s.floodSummaryKey({ app: 'Fixture', source: 'Fixture', urgency: 1 })
+    const critSummaryKey = s.floodSummaryKey({ app: 'Fixture', source: 'Fixture', urgency: 2 })
+    assert.notEqual(critSummaryKey, normSummaryKey)
+
+    const firstCrit = s.fakeNotification(20, 'Crit 1', 2)
+    s.admit(firstCrit)
+    assert.equal(firstCrit.tracked, true)
+    assert.equal(s.toasts.count, 12)
+
+    for (let i = 2; i <= 10; i++) s.admit(s.fakeNotification(20 + i, 'Crit ' + i, 2))
+    assert.equal(s.toasts.count, 21)
+
+    const eleventh = s.fakeNotification(40, 'Crit 11', 2)
+    s.admit(eleventh)
+    assert.equal(eleventh.closeAttempts, 1)
+    assert.equal(s.toasts.count, 22)
+    const critSummary = s.toasts.rows.find(r => r.key === critSummaryKey)
+    assert.ok(critSummary)
+    assert.equal(critSummary.summary, 'notifications.flooded:1')
+    assert.equal(critSummary.urgency, 1)
+    assert.equal(s.toasts.rows.find(r => r.key === normSummaryKey).summary, 'notifications.flooded:3')
+    assert.equal(s.historyEntries.filter(e => e.closed_reason === 'flooded').length, 4)
+  })
+}
+
+{ // 7. Updates and copies are free
+  withFloodClock(1700000000000, clk => {
+    for (const initial of [10, 9]) {
+      // (a) replaces_id update
+      const s = clk.scope()
+      const fakes = Array.from({ length: initial }, (_, i) => s.fakeNotification(i + 1, 'Msg ' + (i + 1)))
+      s.admit(...fakes)
+      const first = fakes[0]
+      const firstKey = s.keyForOriginal(first.id)
+      const summaryKey = s.floodSummaryKey({ app: 'Fixture', source: 'Fixture', urgency: 1 })
+      first.replace({ body: 'edited' })
+      s.drainCallLater()
+      assert.equal(s.toasts.count, initial)
+      assert.equal(s.toasts.get(s.rowIndexFor(firstKey)).body, 'edited')
+      assert.equal(first.tracked, true)
+      assert.equal(s.rowIndexFor(summaryKey), -1)
+      assert.equal(s.historyEntries.filter(e => e.closed_reason === 'flooded').length, 0)
+      if (initial === 9) {
+        const tenth = s.fakeNotification(50, 'Tenth')
+        s.admit(tenth)
+        assert.equal(tenth.tracked, true)
+        assert.equal(s.toasts.count, 10)
+        const eleventh = s.fakeNotification(51, 'Eleventh')
+        s.admit(eleventh)
+        assert.equal(eleventh.closeAttempts, 1)
+        assert.equal(s.toasts.count, 11)
+        assert.equal(s.toasts.rows.find(r => r.key === summaryKey).summary, 'notifications.flooded:1')
+      }
+
+      // (b) word-for-word duplicate copy
+      const d = clk.scope()
+      const dupes = Array.from({ length: initial }, (_, i) => d.fakeNotification(i + 1, 'Msg ' + (i + 1)))
+      d.admit(...dupes)
+      const orig = dupes[0]
+      const origKey = d.keyForOriginal(orig.id)
+      const dupSummaryKey = d.floodSummaryKey({ app: 'Fixture', source: 'Fixture', urgency: 1 })
+      const copy = Object.assign(d.fakeNotification(40, orig.summary), {
+        body: orig.body, appName: orig.appName, actions: orig.actions.slice(),
+      })
+      d.admit(copy)
+      assert.equal(d.toasts.count, initial)
+      assert.equal(orig.tracked, false)
+      assert.equal(orig.dismissals, 1)
+      assert.equal(copy.tracked, true)
+      assert.equal(d.refs[origKey], copy)
+      assert.equal(d.rowIndexFor(dupSummaryKey), -1)
+      assert.equal(d.historyEntries.filter(e => e.closed_reason === 'flooded').length, 0)
+      if (initial === 9) {
+        const tenth = d.fakeNotification(50, 'Tenth')
+        d.admit(tenth)
+        assert.equal(tenth.tracked, true)
+        assert.equal(d.toasts.count, 10)
+        const eleventh = d.fakeNotification(51, 'Eleventh')
+        d.admit(eleventh)
+        assert.equal(eleventh.closeAttempts, 1)
+        assert.equal(d.toasts.count, 11)
+        assert.equal(d.toasts.rows.find(r => r.key === dupSummaryKey).summary, 'notifications.flooded:1')
+      }
+    }
+
+    // (c) card not yet inserted: update before drain, and copy before drain
+    {
+      const s = clk.scope()
+      s.admit(...Array.from({ length: 9 }, (_, i) => s.fakeNotification(i + 1, 'Msg ' + (i + 1))))
+      const tenth = s.fakeNotification(10, 'Pending')
+      const summaryKey = s.floodSummaryKey({ app: 'Fixture', source: 'Fixture', urgency: 1 })
+      s.handleNotification(tenth)
+      tenth.replace({ body: 'edited' })
+      s.drainCallLater()
+      assert.equal(s.toasts.count, 10)
+      assert.equal(s.toasts.get(s.rowIndexFor(s.keyForOriginal(10))).body, 'edited')
+      assert.equal(tenth.tracked, true)
+      assert.equal(s.rowIndexFor(summaryKey), -1)
+      assert.equal(s.historyEntries.filter(e => e.closed_reason === 'flooded').length, 0)
+      const extra = s.fakeNotification(11, 'Extra')
+      s.admit(extra)
+      assert.equal(extra.closeAttempts, 1)
+      assert.equal(s.toasts.rows.find(r => r.key === summaryKey).summary, 'notifications.flooded:1')
+    }
+    {
+      const s = clk.scope()
+      s.admit(...Array.from({ length: 9 }, (_, i) => s.fakeNotification(i + 1, 'Msg ' + (i + 1))))
+      const tenth = s.fakeNotification(10, 'Pending')
+      const copy = Object.assign(s.fakeNotification(11, tenth.summary), {
+        body: tenth.body, appName: tenth.appName, actions: tenth.actions.slice(),
+      })
+      const summaryKey = s.floodSummaryKey({ app: 'Fixture', source: 'Fixture', urgency: 1 })
+      s.handleNotification(tenth)
+      const tenthKey = s.keyForOriginal(10)
+      s.handleNotification(copy)
+      s.drainCallLater()
+      assert.equal(s.toasts.count, 10)
+      assert.equal(copy.tracked, true)
+      assert.equal(tenth.tracked, false)
+      assert.equal(s.refs[tenthKey], copy)
+      assert.equal(s.rowIndexFor(summaryKey), -1)
+      assert.equal(s.historyEntries.filter(e => e.closed_reason === 'flooded').length, 0)
+      const extra = s.fakeNotification(12, 'Extra')
+      s.admit(extra)
+      assert.equal(extra.closeAttempts, 1)
+      assert.equal(s.toasts.rows.find(r => r.key === summaryKey).summary, 'notifications.flooded:1')
+    }
+  })
+}
+
+{ // 8. A verification code is free
+  withFloodClock(1700000000000, clk => {
+    const s = clk.scope()
+    s.admit(...Array.from({ length: 9 }, (_, i) => s.fakeNotification(i + 1, 'Msg ' + (i + 1))))
+    const bucketsBefore = plain(s.floodBuckets)
+    const code1 = Object.assign(s.fakeNotification(20, 'Sign in'), { body: 'Your verification code is 938271' })
+    s.admit(code1)
+    assert.equal(s.toasts.count, 10)
+    const code1Row = s.toasts.rows.find(r => r.summary === 'Sign in')
+    assert.equal(code1Row.code, '938271')
+    assert.deepEqual(plain(s.floodBuckets), bucketsBefore)
+
+    const code2 = Object.assign(s.fakeNotification(21, 'Critical sign in', 2), { body: 'Your verification code is 938271' })
+    s.admit(code2)
+    assert.equal(s.toasts.count, 11)
+    const code2Row = s.toasts.rows.find(r => r.summary === 'Critical sign in')
+    assert.equal(code2Row.code, '938271')
+    assert.notEqual(code2Row.key, code1Row.key)
+    assert.deepEqual(plain(s.floodBuckets), bucketsBefore)
+    assert.ok(!Object.keys(s.floodBuckets).some(k => k.startsWith('critical\n')))
+
+    const tenth = s.fakeNotification(22, 'Tenth ordinary')
+    s.admit(tenth)
+    assert.equal(tenth.tracked, true)
+    assert.equal(s.toasts.count, 12)
+    const eleventh = s.fakeNotification(23, 'Eleventh ordinary')
+    s.admit(eleventh)
+    assert.equal(eleventh.closeAttempts, 1)
+    assert.equal(s.toasts.count, 13)
+    const summaryKey = s.floodSummaryKey({ app: 'Fixture', source: 'Fixture', urgency: 1 })
+    assert.equal(s.toasts.rows.find(r => r.key === summaryKey).summary, 'notifications.flooded:1')
+
+    // Also with no token left (ten admissions)
+    const empty = clk.scope()
+    empty.admit(...Array.from({ length: 10 }, (_, i) => empty.fakeNotification(i + 1, 'Msg ' + (i + 1))))
+    const otp = Object.assign(empty.fakeNotification(30, 'Late code'), { body: 'Your verification code is 938271' })
+    empty.admit(otp)
+    assert.equal(empty.toasts.count, 11)
+    assert.equal(empty.toasts.rows.find(r => r.summary === 'Late code').code, '938271')
+    assert.equal(empty.historyEntries.filter(e => e.closed_reason === 'flooded').length, 0)
+  })
+}
+
+{ // 8b. The summary card is not a dedupe target
+  withFloodClock(1700000000000, clk => {
+    const { s } = newFloodedState(clk)
+    const summaryKey = s.floodSummaryKey({ app: 'Fixture', source: 'Fixture', urgency: 1 })
+    const mimic = Object.assign(s.fakeNotification(30, 'notifications.flooded:3'), { body: '', actions: [] })
+    s.admit(mimic)
+    assert.equal(s.toasts.rows.find(r => r.key === summaryKey).summary, 'notifications.flooded:4')
+    assert.equal(s.refs[summaryKey], undefined)
+    assert.ok(s.liveEntries.every(e => e.key !== summaryKey))
+    assert.equal(mimic.closeAttempts, 1)
+  })
+}
+
+{ // 9. Refill and recount
+  withFloodClock(1700000000000, clk => {
+    const { s } = newFloodedState(clk)
+    const summaryKey = s.floodSummaryKey({ app: 'Fixture', source: 'Fixture', urgency: 1 })
+
+    clk.advance(3000)
+    const refilled = s.fakeNotification(20, 'Refilled')
+    const excess4 = s.fakeNotification(21, 'Excess 4')
+    s.admit(refilled, excess4)
+    assert.equal(refilled.tracked, true)
+    assert.equal(excess4.closeAttempts, 1)
+    assert.equal(s.toasts.count, 12)
+    assert.equal(s.toasts.rows.find(r => r.key === summaryKey).summary, 'notifications.flooded:4')
+
+    // Dismiss without instant: excess arriving while leaving does not revive it.
+    s.snapshot = () => ({ [summaryKey]: { y: 0, scale: 1, opacity: 1, height: 58 } })
+    s.closeToast(summaryKey, 'dismissed')
+    assert.equal(s.leaving[summaryKey], 'dismissed')
+    const whileLeaving = s.fakeNotification(22, 'While leaving')
+    s.admit(whileLeaving)
+    assert.equal(s.leaving[summaryKey], 'dismissed')
+    assert.equal(s.toasts.rows.find(r => r.key === summaryKey).summary, 'notifications.flooded:4')
+    assert.ok(s.historyEntries.some(e => e.summary === 'While leaving' && e.closed_reason === 'flooded'))
+
+    // Finish departure, then next excess starts a new summary card at 1.
+    s.finishDeparted(clk.now + 1000)
+    assert.equal(s.rowIndexFor(summaryKey), -1)
+    assert.equal(s.liveKeys[summaryKey], undefined)
+    assert.ok(s.historyEntries.every(e => e.key !== summaryKey))
+    const afterGone = s.fakeNotification(23, 'After gone')
+    s.admit(afterGone)
+    assert.equal(s.toasts.rows.find(r => r.key === summaryKey).summary, 'notifications.flooded:1')
+
+    // Repeat leaving check with instant flag before draining.
+    s.closeToast(summaryKey, 'dismissed', true)
+    assert.equal(s.leaving[summaryKey], 'dismissed')
+    const duringInstant = s.fakeNotification(24, 'During instant')
+    s.handleNotification(duringInstant)
+    assert.equal(s.leaving[summaryKey], 'dismissed')
+    assert.equal(s.toasts.rows.find(r => r.key === summaryKey).summary, 'notifications.flooded:1')
+    assert.ok(s.historyEntries.some(e => e.summary === 'During instant' && e.closed_reason === 'flooded'))
+    s.drainCallLater()
+    assert.equal(s.rowIndexFor(summaryKey), -1)
+    assert.equal(s.liveKeys[summaryKey], undefined)
+    assert.ok(s.historyEntries.every(e => e.key !== summaryKey))
+    s.admit(s.fakeNotification(25, 'Restarted after instant'))
+    assert.equal(s.toasts.rows.find(r => r.key === summaryKey).summary, 'notifications.flooded:1')
+
+    // Other order (excess queued before dismiss), for both instant=false and instant=true.
+    for (const instant of [false, true]) {
+      const { s: q } = newFloodedState(clk)
+      const qKey = q.floodSummaryKey({ app: 'Fixture', source: 'Fixture', urgency: 1 })
+      if (!instant) q.snapshot = () => ({ [qKey]: { y: 0, scale: 1, opacity: 1, height: 58 } })
+      q.handleNotification(q.fakeNotification(30, 'Queued before dismiss'))
+      q.closeToast(qKey, 'dismissed', instant)
+      q.drainCallLater()
+      if (!instant) q.finishDeparted(clk.now + 1000)
+      assert.equal(q.rowIndexFor(qKey), -1)
+      assert.equal(q.liveKeys[qKey], undefined)
+      assert.equal(q.leaving[qKey], undefined)
+      assert.ok(q.historyEntries.every(e => e.key !== qKey))
+      assert.ok(q.historyEntries.every(e => e.closed_reason === 'flooded'))
+      q.admit(q.fakeNotification(31, 'Fresh after queued dismiss'))
+      assert.equal(q.toasts.rows.find(r => r.key === qKey).summary, 'notifications.flooded:1')
+    }
+  })
+}
+
+{ // 10. Ephemeral excess leaves no trace
+  withFloodClock(1700000000000, clk => {
+    for (const form of [
+      { appName: 'notify-send' },
+      { appName: 'omarchy-action' },
+      { appName: 'Fixture', hints: { transient: true } },
+    ]) {
+      const s = clk.scope()
+      const fakes = Array.from({ length: 13 }, (_, i) => Object.assign(s.fakeNotification(i + 1, 'Eph ' + (i + 1)), form))
+      s.admit(...fakes)
+      assert.equal(s.toasts.count, 11, form.appName)
+      const summaryKey = s.floodSummaryKey({ app: form.appName, source: form.appName, urgency: 1 })
+      assert.equal(s.toasts.rows.find(r => r.key === summaryKey).summary, 'notifications.flooded:3', form.appName)
+      assert.equal(s.historyEntries.filter(e => e.closed_reason === 'flooded').length, 0, form.appName)
+    }
+  })
+}
+
+{ // 11. Quiet spends nothing
+  withFloodClock(1700000000000, clk => {
+    const dnd = clk.scope()
+    dnd.doNotDisturb = true
+    dnd.admit(...Array.from({ length: 13 }, (_, i) => dnd.fakeNotification(i + 1, 'Dnd ' + (i + 1))))
+    assert.equal(dnd.toasts.count, 0)
+    assert.equal(dnd.historyEntries.filter(e => e.closed_reason === 'silenced').length, 13)
+    assert.equal(dnd.historyEntries.filter(e => e.closed_reason === 'flooded').length, 0)
+    assert.deepEqual(plain(dnd.floodBuckets), {})
+    dnd.doNotDisturb = false
+    dnd.admit(...Array.from({ length: 10 }, (_, i) => dnd.fakeNotification(30 + i, 'After dnd ' + (i + 1))))
+    assert.equal(dnd.toasts.count, 10)
+
+    const fsScope = clk.scope()
+    const game = { lastIpcObject: { fullscreen: 2, class: 'steam_app_31' } }
+    fsScope.Quickshell.screens = [{ name: 'fixture-display',
+      monitor: { activeWorkspace: { hasFullscreen: true, toplevels: { values: [game] } } } }]
+    fsScope.admit(...Array.from({ length: 13 }, (_, i) => fsScope.fakeNotification(i + 1, 'Fs ' + (i + 1))))
+    assert.equal(fsScope.toasts.count, 0)
+    assert.equal(fsScope.historyEntries.filter(e => e.closed_reason === 'fullscreen').length, 13)
+    assert.equal(fsScope.historyEntries.filter(e => e.closed_reason === 'flooded').length, 0)
+    assert.deepEqual(plain(fsScope.floodBuckets), {})
+  })
+}
+
+{ // 12. Capacity comes first
+  withFloodClock(1700000000000, clk => {
+    const s = clk.scope()
+    s.maxLiveNotifications = 10
+    s.admit(...Array.from({ length: 10 }, (_, i) => s.fakeNotification(i + 1, 'Cap ' + (i + 1))))
+    const eleventh = s.fakeNotification(11, 'Cap 11')
+    s.admit(eleventh)
+    assert.equal(eleventh.tracked, false)
+    assert.equal(s.toasts.count, 10)
+    const summaryKey = s.floodSummaryKey({ app: 'Fixture', source: 'Fixture', urgency: 1 })
+    assert.equal(s.rowIndexFor(summaryKey), -1)
+    assert.equal(s.historyEntries.filter(e => e.closed_reason === 'flooded').length, 0)
+    assert.equal(s.floodCounts[summaryKey], undefined)
+  })
 }
 
 console.log('notification logic: passed')

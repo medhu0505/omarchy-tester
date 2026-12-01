@@ -4,8 +4,10 @@
 .import "Security.js" as Security
 .import "Markup.js" as Markup
 .import "Detect.js" as Detect
+.import "Delivery.js" as Delivery
 
 var QSIMAGE = /^image:\/\/qsimage\/[0-9]+\/[0-9]+$/
+var ICON_NAME = /^[a-zA-Z0-9_.-]{1,256}$/
 
 // Everything a card draws and a history entry needs, read defensively from an
 // arbitrary sender.
@@ -25,6 +27,7 @@ function snapshot(n, key, urgencyEnum) {
     // Read whole: a path cut short names another file.
     img = Security.localImagePath(n.image)
   }
+  var icon = Security.bounded(n.appIcon || named, 256)
   var hints = n.hints || {}
   var raw = { app: Security.bounded(n.appName, Security.MAX_APP_NAME), summary: Security.bounded(n.summary, Security.MAX_SUMMARY),
               body: Security.bounded(n.body, Security.MAX_BODY) }
@@ -50,8 +53,9 @@ function snapshot(n, key, urgencyEnum) {
     sticky: hints["omarchy-sticky"] === true || hints["omarchy-sticky"] === 1,
     app: raw.app,
     // Else the desktop-entry hint, which names the app's .desktop file and so,
-    // usually, its icon. normalise() drops it when it is a path (Chrome's).
-    appIcon: Security.bounded(n.appIcon || named || n.desktopEntry, 256),
+    // usually, its icon. A path in app_icon (Chromium's temp logo) is not a
+    // name and gives way to the hint too; normalise() drops a path in either.
+    appIcon: ICON_NAME.test(icon) ? icon : Security.bounded(n.desktopEntry, 256),
     summary: id.summary,
     body: id.body,
     // What the sender sent, so a replay keeps the source anchor.
@@ -99,7 +103,9 @@ function isDuplicate(row, shown) {
 }
 
 // A restored row has no live sender, and its original timeout has long run
-// out. It gets a short grace instead; critical still waits for you.
+// out. It gets a short grace instead; critical still waits for you — but a
+// browser's counts as normal (Delivery.expiryUrgency), since it only
+// vouches for a web push.
 var RESTORE_GRACE = 20000
 
 // Every field a row can have, with its default. A ListModel fixes its roles
@@ -124,7 +130,7 @@ function normalise(row) {
   out.app = out.app.slice(0, Security.MAX_APP_NAME)
   out.summary = out.summary.slice(0, Security.MAX_SUMMARY)
   out.source = out.source.slice(0, Security.MAX_SOURCE)
-  out.appIcon = /^[a-zA-Z0-9_.-]{1,256}$/.test(out.appIcon) ? out.appIcon : ""
+  out.appIcon = ICON_NAME.test(out.appIcon) ? out.appIcon : ""
   out.link = Security.safeHttpUrl(out.link)
   out.glyph = Security.safeGlyph(out.glyph)
   var argv = Security.parseExecArgv(out.execArgv)
@@ -152,8 +158,9 @@ function restored(entry) {
   var found = Detect.scan(row.summary, row.body)
   row.link = found.link
   row = normalise(row)
-  // A critical card, or a sticky one, still waits for whoever comes back.
-  row.duration = row.urgency === 2 || row.sticky ? 0 : RESTORE_GRACE
+  // A sender's own critical, or a sticky card, still waits. A browser's
+  // web-push critical expires on the same grace as a normal card.
+  row.duration = row.sticky || Delivery.expiryUrgency(row, row.urgency) === 2 ? 0 : RESTORE_GRACE
   row.restored = true
   return row
 }

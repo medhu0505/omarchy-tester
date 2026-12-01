@@ -1,6 +1,6 @@
 # Notices
 
-Notifications land in the top-right corner of the focused display. You can also quickly access the date and time, battery status, and current weather using the hotkey notices.
+Notifications follow the bar on the focused display: top-right with a top bar, bottom-left with a left bar, and bottom-right with a bottom or right bar. Bottom notifications stack upward. You can also quickly access the date and time, battery status, and current weather using the hotkey notices.
 
 ## Notifications
 
@@ -11,6 +11,8 @@ Cards offer what they carry: _Copy code_ for verification codes (kept out of [cl
 `Super + ,` dismisses the newest notification, or opens what it points to when it offers that, `Super + Alt + ,` dismisses only the last one, `Super + Shift + ,` dismisses them all, and `Super + Shift + Alt + ,` opens the history. To use them without the mouse, press `Super + Ctrl + ,`. The newest notification is selected and its buttons numbered: press a number to use one, `Enter` to click the notification, `↑` and `↓` to move between notifications, `Delete` to dismiss one, and `Esc` to give the keyboard back. It also lets go on its own after a few idle seconds.
 
 Silencing notifications holds them back, except Omarchy's own confirmations, emergency alerts, and verification codes, which you asked for a moment ago. Put the last few back on screen, held back or not, with `Super + Shift + Alt + ,`. History is kept for a day.
+
+When an app sends many notifications at once, only the first ten appear right away, followed by one more every few seconds, with one summary card showing how many were held back. The held-back notifications are kept in history, which `Super + Shift + Alt + ,` opens.
 
 ## Hotkey notices
 

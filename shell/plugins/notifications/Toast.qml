@@ -18,6 +18,9 @@ Item {
 
   property var row: ({})
   property var place: ({ y: 0, scale: 1, opacity: 1, z: 1, front: true, hidden: false })
+  // Leads its deck. Given apart from `place`, which depends on this card's own
+  // height, because the buttons this shows change that height.
+  property bool front: true
   property var scene: null                   // owns the clock; without it the card stands still
   property bool expanded: false
   property bool sole: false                  // the only card on screen
@@ -101,10 +104,10 @@ Item {
     }
   }
 
-  // The body opens in an open deck, or on hover when nothing else is on
-  // screen. Never in a collapsed stack: every card there is drawn at the front
-  // one's height, so a tall one would hang out of it.
-  readonly property bool bodyOpen: expanded || (hovered && sole)
+  // A card with buttons is open from the start, so hover never moves them.
+  readonly property bool bodyOpen: Delivery.bodyOpen({
+    expanded: expanded, hovered: hovered, sole: sole, buttons: allDeeds.length
+  })
   readonly property int bodyLines: bodyOpen ? 8 : 2
 
   // Every code the body carried; two or more have to say which they copy.
@@ -228,11 +231,11 @@ Item {
   property real drawnHeight: targetHeight
 
 
-  y: scene ? scene.at(row.key, "y") : 0
+  y: scene ? scene.cardY(scene.at(row.key, "y"), height) : 0
   z: place.z
   scale: scene ? scene.at(row.key, "scale") : 1
   opacity: place.hidden ? 0 : (scene ? scene.at(row.key, "opacity") : 1)
-  transformOrigin: Item.Top
+  transformOrigin: scene && scene.growUp ? Item.Bottom : Item.Top
 
   // `visible` is deliberately unbound: anything derived from layout output
   // (opacity, place.hidden) closes a binding loop through `heights`. A hidden
@@ -575,7 +578,7 @@ Item {
                 leftMargin: plate.borderLeft; rightMargin: plate.borderRight
                 bottomMargin: plate.borderBottom }
 
-      readonly property bool shown: card.allDeeds.length > 0 && (card.expanded ? card.hovered : card.place.front)
+      readonly property bool shown: card.allDeeds.length > 0 && (card.expanded ? card.hovered : card.front)
       readonly property int columns: Math.max(1, Math.min(3, card.allDeeds.length))
       readonly property int rows: Math.ceil(card.allDeeds.length / columns)
       readonly property real rule: 1

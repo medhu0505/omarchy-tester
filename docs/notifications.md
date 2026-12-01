@@ -1,6 +1,6 @@
 # Notifications
 
-The shell is the notification daemon: `shell/plugins/notifications/Service.qml` hosts a Quickshell `NotificationServer` that claims `org.freedesktop.Notifications` on the session bus, so anything that speaks the freedesktop protocol (notify-send, libnotify apps, Chromium web apps) is drawn as a card in a deck at the top-right corner. The end-user view is in `manual/10-notices.md`.
+The shell is the notification daemon: `shell/plugins/notifications/Service.qml` hosts a Quickshell `NotificationServer` that claims `org.freedesktop.Notifications` on the session bus, so anything that speaks the freedesktop protocol (notify-send, libnotify apps, Chromium web apps) is drawn as a card in a deck beside the bar: top-right for a top bar, bottom-left for a left bar, and bottom-right for a bottom or right bar. Bottom decks stack and arrive upward. The end-user view is in `manual/10-notices.md`.
 
 ## Files
 
@@ -14,7 +14,7 @@ The shell is the notification daemon: `shell/plugins/notifications/Service.qml` 
 | `Security.js` | URL policy, bounds, the sender image path policy, the `omarchy-exec-argv` and glyph checks |
 | `Icons.js` | The names a card's icon may go by: site names, symbolic icons |
 | `Layout.js` | Pure deck layout: rows in, placements out |
-| `Delivery.js` | Quiet rules, ephemeral rules, bar clearance |
+| `Delivery.js` | Quiet rules, flood control, ephemeral rules, bar clearance |
 
 The JS modules also load in Node: `test/shell.d/notifications-test.sh` covers them without a compositor, along with the startup cleanup.
 
@@ -22,7 +22,7 @@ The JS modules also load in Node: `test/shell.d/notifications-test.sh` covers th
 
 Each notification gets its own key (`n…`); the sender's id names a slot that `replaces_id` reuses, not an event. A notification that repeats a live card word for word within two seconds takes over that card's slot the same way, and the copy it supersedes is closed at its sender: a web app open in several tabs sends one reminder once per tab. Same means the same app, source, headline, text and click command (`Store.isDuplicate`), offering the same buttons, the sender's own included; the picture is not compared, since Chromium hands each copy its own temporary file, and a card on its way out is left to go. Cards group by source: per site for browser notifications (the leading `<a href>` Chromium adds is lifted off and becomes the source, but only from a browser and only for an http(s) href that passes the URL policy), per app name otherwise.
 
-A collapsed deck draws its cards at the front card's height; hovering opens it. While the pointer is on an open deck, new cards are held back for at most 30 seconds. All positions, scales, opacities and heights come from one clock (`Service.at()`): a change snapshots the current state, recomputes the layout, and starts one move for every card. A leaving card keeps its model row until that move finishes.
+A collapsed deck draws its cards at the front card's height; hovering opens it. A card shows two lines of its text, and up to eight in an open deck, on hover when it is the only card, or from the start when it has buttons, so the bar along its bottom edge never moves under a pointer heading for it (`Delivery.bodyOpen`). While the pointer is on an open deck, new cards are held back for at most 30 seconds. All positions, scales, opacities and heights come from one clock (`Service.at()`): a change snapshots the current state, recomputes the layout, and starts one move for every card. A leaving card keeps its model row until that move finishes.
 
 Live `Notification` objects are kept in a plain JS map (`refs`), never a ListModel role, which would dangle once the server destroys the object. At most 100 are live.
 
@@ -30,7 +30,7 @@ The surface is one fixed-width `WlrLayer.Overlay` window per output (namespace `
 
 ## Toast lifecycle
 
-A card stays at least 5s (low), 8s (normal), or until dismissed (critical), stretched up to 30s by a longer `expire_timeout`. Its time pauses while the deck is open; a content update restarts it. Left-click activates; right-click, middle-click, or the close mark on hover dismisses.
+A card stays at least 5s (low), 8s (normal), or until dismissed (critical), stretched up to 30s by a longer `expire_timeout`. Critical from a browser (Chromium, Google Chrome, Firefox and the like) counts as normal here: the browser relays a web push that asked for attention, and only a sender's own critical waits until dismissed. Its time pauses while the deck is open; a content update restarts it. Left-click activates; right-click, middle-click, or the close mark on hover dismisses.
 
 A click tries, in order: the card's `omarchy-exec-argv` command; the sender's `default` action; the sender's window by pid; a window showing the source (exact class, then for a site a browser window whose title names it); the site itself; the first link in the text; `omarchy-hyprland-focus-app` by app name.
 
@@ -38,8 +38,8 @@ A click tries, in order: the card's `omarchy-exec-argv` command; the sender's `d
 
 The shell keeps its state in `~/.local/state/omarchy/notifications/` (0700), three JSON files it reads with `FileView` once at startup and rewrites whole:
 
-- `live.json`: the rows on screen, oldest first, put back after a shell restart with a 20s grace (critical ones still wait). At most 100.
-- `history.json`: closed rows, newest first, each with `closed_ts` and `closed_reason`. Capped at 100 entries and 24 hours. Rows whose reason is `silenced` were held back by Do Not Disturb; `fullscreen` marks rows held back while the target display had a fullscreen window.
+- `live.json`: the rows on screen, oldest first, put back after a shell restart with a 20s grace (critical ones still wait, a browser's excepted as on arrival). At most 100.
+- `history.json`: closed rows, newest first, each with `closed_ts` and `closed_reason`. Capped at 100 entries and 24 hours. Rows whose reason is `silenced` were held back by Do Not Disturb; `fullscreen` marks rows held back while the target display had a fullscreen window; `flooded` marks excess rows held back by flood control.
 - `quiet.json`: `{ dnd }`.
 
 A card with the `transient` hint is never written to either file, as the hint asks: it is not put back after a restart and leaves no history when it closes. Its sender sends it again when it still applies, as `omarchy-migrate-notify` does at every login.
@@ -55,7 +55,7 @@ At startup one process makes the directory and those files; a symlink in place o
 Icons are resolved in the shell, the way the dock resolves its own, by each card (`Toast.qml`, with the names from `Icons.js`). The first that loads wins:
 
 1. The sender's image: an in-memory `image-data` picture (`image://qsimage/…`), or a local file named by the `image-path` hint.
-2. The icon theme (`Quickshell.iconPath`): for a browser notification the site's own names first (`app.slack.com`, then `slack`), then the app's icon hint (or its `desktop-entry` hint), source and name. An icon of your own under one of those names in `~/.local/share/icons/hicolor/` is found here, unless the active theme has its own by that name.
+2. The icon theme (`Quickshell.iconPath`): for a browser notification the site's own names first (`app.slack.com`, then `slack`), then the app's icon name (its `desktop-entry` hint when the sender gave none or gave a file path), source and name. An icon of your own under one of those names in `~/.local/share/icons/hicolor/` is found here, unless the active theme has its own by that name.
 3. The icon of a desktop entry matching the hint, source or app (`DesktopEntries.heuristicLookup`); for a site, only the browser's, since a fuzzy match on a domain label would put Google Contacts on `mail.google.com`.
 4. The glyph an Omarchy sender asked for, else the first letter of the source.
 
@@ -78,6 +78,16 @@ Three kinds of notification get through Do Not Disturb and fullscreen silencing:
 - a detected verification code: it was asked for a moment ago and expires in minutes.
 
 Silenced notifications are recorded in history, so `showHistory` can put them back on screen. Ephemeral ones (the `transient` hint, or `app_name` `notify-send`/`omarchy-action`) are dropped.
+
+## Flood control
+
+Each sender gets a per-sender token bucket (`Delivery.floodKey`, `Delivery.floodAdmit`) keyed on `(class, app, source)` with `app` and `source` trimmed and lower-cased. A sender is an app, or for a browser notification a single site (its lifted `source`), so one noisy site does not throttle another site in the same browser or another app. Critical notifications (`urgency` 2) use a separate `critical` class bucket from normal and low notifications (`normal`), so a normal flood cannot block critical alerts from the same sender and vice versa.
+
+Each bucket allows a burst of 10 new cards (`Delivery.FLOOD_BURST`) and refills by 1 every 3 seconds (`Delivery.FLOOD_REFILL_MS`). The check runs after the 100-card live capacity check and after quiet rules. Notifications held back by Do Not Disturb or fullscreen silencing, `replaces_id` updates to a live card, word-for-word duplicate copies within the deduplication window, and verification-code notifications (even when critical) spend no token and are never dropped by flood control.
+
+An excess new notification never reaches the screen: its sender object is closed, it is recorded in `history.json` with `closed_reason` `flooded` unless it is ephemeral (in which case it is dropped), and it increments one daemon-owned summary card per bucket (`flood<md5>`). The summary card is always urgency Normal (including for the critical bucket), is never persisted to `live.json` or `history.json`, and is skipped by duplicate matching so a sender cannot hijack it. If the summary card is dismissed or expires while more excess arrives, it is left to finish leaving without being revived, and the next excess after it is gone starts a fresh summary card at 1.
+
+Limits: there is no global rate limit across senders beyond the 100 live-card cap, and a sender that renames itself on every notification lands in a fresh bucket each time and is not limited.
 
 ## Appearance
 
