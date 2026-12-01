@@ -279,30 +279,30 @@ function childCount(items, itemOrder, id) {
   return count
 }
 
-// `alt:` names another action entry that stands in for this row while
-// Alt is held: Reboot becomes Reboot to BIOS. The stand-in is an ordinary
-// entry, so it translates, searches, and routes like any other; it is only
-// kept out of its submenu's list, where it would duplicate the row it
-// replaces. A stand-in whose `when:` fails, or whose `disabled:` succeeds,
-// leaves the row as it is.
+// `alt:` names another entry that stands in for this row while Alt is held:
+// Reboot becomes Reboot into…, a submenu of the other ways to reboot. The
+// stand-in is an action, run in the row's place, or a submenu, opened in its
+// place. It is an ordinary entry, so it translates, searches, and routes like
+// any other; it is only kept out of its submenu's list, where it would
+// duplicate the row it replaces. A stand-in whose `when:` fails, or whose
+// `disabled:` succeeds, leaves the row as it is.
 function altVariant(items, whenResults, disabledResults, entry) {
-  if (!entry || !entry.alt) return null
-  var variant = item(items, entry.alt)
-  if (!variant || variant.kind !== "action") return null
+  var variant = entry && entry.alt ? item(items, entry.alt) : null
+  if (!variant || (variant.kind !== "action" && variant.kind !== "menu")) return null
   if (variant.when && whenResults && whenResults[variant.id] === false) return null
   if (isDisabled(disabledResults, variant)) return null
   return variant
 }
 
-// Only an action can stand in, so a reference to anything else (a submenu,
-// a missing id) hides nothing.
+// Only an action or a submenu can stand in, so a reference to anything else
+// (a link, a missing id) hides nothing.
 function altVariantIds(items, itemOrder) {
   var ids = {}
   var order = Array.isArray(itemOrder) ? itemOrder : []
   for (var i = 0; i < order.length; i++) {
     var entry = item(items, order[i])
     var variant = entry && entry.alt ? item(items, entry.alt) : null
-    if (variant && variant.kind === "action") ids[variant.id] = true
+    if (variant && (variant.kind === "action" || variant.kind === "menu")) ids[variant.id] = true
   }
   return ids
 }

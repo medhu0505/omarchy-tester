@@ -103,7 +103,7 @@ Item {
   onFilterTextChanged: if (filterInput.text !== filterText) filterInput.text = filterText
   property int selectedIndex: 0
   property bool cursorActive: false
-  // Rows with a `alt:` stand-in show and run it while this holds.
+  // Rows with an `alt:` stand-in show and run it while this holds.
   property bool altHeld: false
   property int requestSerial: 0
   property int applySerial: 0
@@ -789,7 +789,7 @@ Item {
       }
       rows = currentRows.concat(drilldownRows)
     } else {
-      // A Alt stand-in shows in place of its row, never beside it.
+      // An Alt stand-in shows in place of its row, never beside it.
       var altVariants = MenuModel.altVariantIds(root.items, root.itemOrder)
       for (var j = 0; j < root.itemOrder.length; j++) {
         var child = root.item(root.itemOrder[j])
@@ -955,13 +955,16 @@ Item {
       filterText = ""
       if (root.appLibrary) root.appLibrary.launch(appId, label)
     } else {
-      var variant = root.altHeld ? root.altVariantFor(row.itemId) : null
-      if (variant) root.applySelected(variant.id, variant.action)
+      var variant = root.heldVariantFor(row.itemId)
+      if (variant && variant.kind === "menu") root.setActiveMenu(variant.id, true, fromPointer)
+      else if (variant) root.applySelected(variant.id, variant.action)
       else root.applySelected(row.itemId, row.action)
     }
   }
 
-  function altVariantFor(id) {
+  // The stand-in for a row while Alt is held.
+  function heldVariantFor(id) {
+    if (!root.altHeld) return null
     return MenuModel.altVariant(root.items, root.whenResults, root.disabledResults, root.item(id))
   }
 
@@ -1520,12 +1523,14 @@ Item {
         z: root.deleteConfirmOpen ? 20 : 0
 
         // Focus is on filterInput, which forwards every key here first.
+        // With Shift held, XKB layouts commonly turn Alt into Meta (Super is
+        // Qt.Key_Super_L), so Meta counts as Alt.
         Keys.onReleased: function(event) {
-          if (event.key === Qt.Key_Alt) root.altHeld = false
+          if (event.key === Qt.Key_Alt || event.key === Qt.Key_Meta) root.altHeld = false
         }
 
         Keys.onPressed: function(event) {
-          root.altHeld = event.key === Qt.Key_Alt || (event.modifiers & Qt.AltModifier) !== 0
+          root.altHeld = event.key === Qt.Key_Alt || event.key === Qt.Key_Meta || (event.modifiers & Qt.AltModifier) !== 0
 
           if (root.deleteConfirmOpen) {
             // Swallow the rest too, or it would type into the search line behind the dialog.
@@ -1713,7 +1718,7 @@ Item {
               // installed, not to be picked.
               opacity: row.disabled ? 0.4 : 1
               // The entry standing in for this row while Alt is held.
-              readonly property var altVariant: root.altHeld && row.kind === "action" ? root.altVariantFor(row.itemId) : null
+              readonly property var altVariant: root.altHeld && row.kind === "action" ? root.heldVariantFor(row.itemId) : null
               radius: root.cornerRadius
               color: row.hasCursor ? root.selectedBackground : "transparent"
               borderSpec: row.hasCursor ? root.selectedBorderSpec : Border.none()
@@ -1820,10 +1825,12 @@ Item {
                 }
 
                 Text {
+                  // A row whose Alt stand-in is a submenu opens it, so it shows the arrow too.
+                  readonly property bool opensMenu: row.kind === "menu" || row.kind === "link" || (row.altVariant !== null && row.altVariant.kind === "menu")
                   textFormat: Text.PlainText
-                  text: row.kind === "menu" || row.kind === "link" ? (Commons.I18n.rightToLeft ? "‹" : "›") : ""
+                  text: opensMenu ? (Commons.I18n.rightToLeft ? "‹" : "›") : ""
                   color: row.hasCursor ? root.selectedText : root.foreground
-                  opacity: row.kind === "menu" || row.kind === "link" ? 0.36 : 0
+                  opacity: opensMenu ? 0.36 : 0
                   font.family: root.fontFamily
                   font.pixelSize: Style.font.heading
                   font.weight: Font.Normal
