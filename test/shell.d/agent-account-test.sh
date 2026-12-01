@@ -332,7 +332,7 @@ pass "use moves the chosen login into ~/.claude, so running sessions follow"
 [[ $(omarchy-agent-account-exec codex) == "codex home=default args=" ]] || fail "codex stays on its primary until switched"
 # A dispatcher exists only while its CLI is installed: no claude command before
 # Claude Code is.
-dispatchers="$HOME/.local/share/omarchy/agent-accounts/bin"
+dispatchers="$HOME/.local/state/omarchy/agent-accounts/bin"
 # Only the mocks, never a real agent CLI the machine running the test has: its
 # own commands come from a copy of /usr/bin without them.
 system_bin="$test_tmp/system-bin"
@@ -365,6 +365,29 @@ agent_path=$(PATH="$dispatchers:$PATH:$dispatchers" OMARCHY_TEST_SHOW_PATH=1 "$d
 [[ $agent_path == "$dispatchers:"* && :${agent_path#"$dispatchers:"}: != *":$dispatchers:"* ]] ||
   fail "an agent's own subprocesses dispatch too" "$agent_path"
 pass "account dispatch follows the active account"
+
+# An install upgraded from Omarchy 3 has ~/.local/share/omarchy as a link into
+# root's package tree, so none is written there. A dispatcher in any other
+# directory, as earlier releases wrote there, is never taken for the CLI.
+old_dispatchers="$test_tmp/other-home/.local/share/omarchy/agent-accounts/bin"
+mkdir -p "$test_tmp/package-tree" "$old_dispatchers" "$HOME/.local/share"
+ln -sT "$test_tmp/package-tree" "$HOME/.local/share/omarchy"
+PATH=$cli_only_path omarchy-agent-account-dispatch
+[[ -x $dispatchers/claude && -z $(ls -A "$test_tmp/package-tree") ]] ||
+  fail "dispatchers stay out of the linked package tree" "$(ls -A "$test_tmp/package-tree")"
+cp "$dispatchers"/{claude,grok} "$old_dispatchers/"
+[[ $(PATH="$old_dispatchers:$cli_only_path" timeout 10 "$old_dispatchers/claude" --version) == "claude home=default args=--version" ]] ||
+  fail "a dispatcher in another directory runs the real CLI"
+mv "$mock_bin/grok" "$test_tmp/grok-aside"
+if PATH="$old_dispatchers:$cli_only_path" omarchy-install-ai-cli --check grok; then
+  fail "a dispatcher in another directory doesn't make its CLI installed"
+fi
+PATH="$old_dispatchers:$cli_only_path" omarchy-agent-account-dispatch grok
+[[ ! -e $dispatchers/grok ]] || fail "a dispatcher in another directory isn't taken for its CLI"
+mv "$test_tmp/grok-aside" "$mock_bin/grok"
+PATH=$cli_only_path omarchy-agent-account-dispatch grok
+rm "$HOME/.local/share/omarchy"
+pass "dispatchers stay out of the package tree and are never taken for a CLI"
 
 [[ $(OMARCHY_TEST_DEFAULT_AGENT=claude omarchy-agent --inline) == "claude home=default args=--permission-mode auto" ]] ||
   fail "omarchy-agent starts Claude in ~/.claude"
@@ -731,7 +754,7 @@ pass "an added account that can't be selected says so"
 lazy_data="$test_tmp/lazy-mise"
 lazy_bin="$test_tmp/lazy-bin"
 lazy_pkexec="$test_tmp/lazy-pkexec"
-lazy_path="$lazy_pkexec:$pkg_bin:$HOME/.local/share/omarchy/agent-accounts/bin:$lazy_bin:$ROOT/bin:$system_bin"
+lazy_path="$lazy_pkexec:$pkg_bin:$HOME/.local/state/omarchy/agent-accounts/bin:$lazy_bin:$ROOT/bin:$system_bin"
 mkdir -p "$lazy_bin" "$lazy_pkexec"
 for helper in omarchy-notification-send omarchy-agent-usage-update omarchy-default-agent omarchy-launch-browser; do
   ln -s "$mock_bin/$helper" "$lazy_bin/$helper"
