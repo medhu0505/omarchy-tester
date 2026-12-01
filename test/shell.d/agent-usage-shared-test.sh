@@ -764,6 +764,39 @@ if os.geteuid() != 0:
     json.dumps([row._asdict() for row in rows]),
   )
 
+# ---------------------------------------------------------- dsh sessions
+
+from compression import zstd  # noqa: E402
+
+
+# A log of N frames must decode in time linear in N: the old loop copied the
+# whole remaining log once per frame. Sixteen times the frames take about 16
+# times the CPU time when that holds and about 250 times when it doesn't, so
+# the check compares the two in one run, on any machine. CPU time leaves out
+# waits for a busy processor, and the fastest of five runs most other noise.
+def dsh_fastest_cpu_time(log, expected):
+  fastest = None
+  for _ in range(5):
+    started = time.process_time()
+    inflated = collectors.dsh_decompress(log)
+    took = time.process_time() - started
+    if inflated != expected:
+      return None
+    fastest = took if fastest is None else min(fastest, took)
+  return fastest
+
+
+dsh_records = [b'{"type":"assistant/message","i":%d,"text":"%s"}\n' % (i, b"x" * 60) for i in range(40_000)]
+dsh_frames = [zstd.compress(record) for record in dsh_records]
+dsh_small = dsh_fastest_cpu_time(b"".join(dsh_frames[:2_500]), b"".join(dsh_records[:2_500]))
+dsh_large = dsh_fastest_cpu_time(b"".join(dsh_frames), b"".join(dsh_records))
+check(
+  "dsh_decompress takes time linear in the number of frames in a log",
+  bool(dsh_small) and dsh_large is not None and dsh_large < 48 * dsh_small,
+  f"16x the frames took {dsh_large / dsh_small:.1f}x the CPU time" if dsh_small and dsh_large is not None else "wrong output",
+)
+del dsh_records, dsh_frames
+
 # --------------------------------------------------------------- opencode
 
 db = home / ".local" / "share" / "opencode" / "opencode.db"
