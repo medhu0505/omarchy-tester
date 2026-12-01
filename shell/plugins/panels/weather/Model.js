@@ -71,9 +71,14 @@ function parseGeocodingResults(raw) {
   }
 }
 
-function locationCommit(text, suggestions, selectedIndex) {
+function locationCommit(text, suggestions, selectedIndex, suggestionsQuery) {
   var name = String(text || "").replace(/^\s+|\s+$/g, "")
   if (name === "") return { name: "", latitude: null, longitude: null }
+
+  if (suggestionsQuery !== undefined) {
+    var query = String(suggestionsQuery || "").replace(/^\s+|\s+$/g, "")
+    if (query !== name) return { name: name, latitude: null, longitude: null }
+  }
 
   var choices = suggestions || []
   var index = Math.max(0, Math.min(parseInt(selectedIndex, 10) || 0, choices.length - 1))
@@ -129,6 +134,10 @@ function countryUsesImperial(countryName) {
   if (country === "us" || country === "usa" || country === "united states" || country === "united states of america") return true
   if (country === "liberia" || country === "myanmar" || country === "burma") return true
   return false
+}
+
+function measurementLocale(lcAll, lcMeasurement, fallbackLocale) {
+  return String(lcAll || lcMeasurement || fallbackLocale || "").replace(/^\s+|\s+$/g, "")
 }
 
 function shouldUseImperial(unitOverride, localeName, countryName) {
@@ -300,6 +309,7 @@ if (typeof module !== "undefined") {
     normalizedUnit: normalizedUnit,
     localeUsesImperial: localeUsesImperial,
     countryUsesImperial: countryUsesImperial,
+    measurementLocale: measurementLocale,
     shouldUseImperial: shouldUseImperial,
     dayName: dayName,
     openMeteoForecastDays: openMeteoForecastDays,

@@ -32,6 +32,25 @@ Panel {
   // Live connection details from `ip` / /sys / iw.
   property var info: ({})  // { iface, type, ip, prefix, gateway, speed, duplex, ssid, signal, freq, bitrate, rx_bytes, tx_bytes, router_ping_ms, internet_ping_ms }
 
+  // External public IP and GeoIP country fetched on demand while the panel is
+  // open via `omarchy-network-public-ip` (which respects active VPNs and
+  // system proxy settings). Deferred until fresh route details land so an
+  // offline or switched network never displays or copies a stale address.
+  property string publicIp: ""
+  property string publicCountry: ""
+  property string publicCountryCode: ""
+  property bool publicIpLoading: false
+  property bool publicIpForceRefresh: false
+  property string publicIpLookupKey: ""
+  property int publicIpGeneration: 0
+  property int publicIpRequestGeneration: -1
+  property real publicIpFetchedAt: 0
+  property int publicIpRefreshIntervalMs: 30000
+  property int publicIpRetryCount: 0
+  property int publicIpRetryBaseMs: 3000
+  readonly property int publicIpMaxRetries: 3
+  readonly property string publicCountryDisplay: Model.formatCountryDisplay(publicCountry, publicCountryCode)
+
   // Throughput tracking. Rates are computed as deltas between successive
   // `omarchy-network-status --verbose` samples (~1.5s apart via detailsPoll).
   // We hold "prev" alongside a timestamp so the first sample after open or
@@ -146,7 +165,7 @@ Panel {
   property int headerIndex: 0
   readonly property bool canDisconnect: !!connectedWifiNetwork
   readonly property bool headerHasDisconnect: false
-  readonly property bool canShareWifi: info.type === "wifi" && canShareNetwork(connectedWifiNetwork)
+  readonly property bool canShareWifi: kind === "wifi" && info.type === "wifi" && canShareNetwork(connectedWifiNetwork)
   // The hero switch is the Wi-Fi radio, so it only exists when there is a
   // radio to switch. On a wired box it would otherwise sit there reading
   // "off" beside a perfectly live Ethernet connection.
@@ -384,6 +403,7 @@ Panel {
       routerPingLatency = -1
       internetPingLatency = -1
       internetPingPacketLoss = 0
+      clearPublicIp()
       // Quickshell's WifiDevice.scannerEnabled write is synchronous on D-Bus
       // (~80-100ms), so wait for KeyboardPanel's close fade to finish
       // (panel.onVisibleChanged) before releasing it; release now only if the
@@ -481,21 +501,49 @@ Panel {
     connectDirectly(net.ssid)
   }
 
+  function connectedDeviceNames(deviceType) {
+    var names = []
+    var devices = networkDevices || []
+    for (var i = 0; i < devices.length; i++) {
+      if (devices[i] && devices[i].type === deviceType && devices[i].connected && devices[i].name)
+        names.push(devices[i].name)
+    }
+    return names
+  }
+
   // Bar pill state, derived from the native NetworkManager service so the
-  // icon reflects connection changes without polling. Wired is preferred
-  // when both are up, matching the default-route device.
+  // icon reflects connection changes without polling. When both wired and
+  // Wi-Fi are up, follow the lowest-metric main-table physical default route
+  // so local-only Ethernet yields to Wi-Fi.
   readonly property var wiredDevice: findDevice(DeviceType.Wired)
-  readonly property string kind: {
-    if (wiredDevice && wiredDevice.connected) return "ethernet"
-    if (connectedWifiNetwork) return "wifi"
-    // NetworkManager can leave the active profile out of the device's
-    // AvailableConnections, and Quickshell only builds known networks from
-    // that list. An OWE transition-mode network does this between scans: the
-    // in-use access point carries the hidden "_owetm_" SSID, so the profile
-    // for the open SSID looks out of range even while it is connected. Trust
-    // the device's own state then instead of flickering to disconnected.
-    if (wifiDevice && wifiDevice.connected) return "wifi"
-    return "disconnected"
+  readonly property var connectedWiredNames: connectedDeviceNames(DeviceType.Wired)
+  readonly property var connectedWifiNames: connectedDeviceNames(DeviceType.Wifi)
+  readonly property bool wiredConnected: !!(wiredDevice && wiredDevice.connected)
+  // NetworkManager can leave the active profile out of the device's
+  // AvailableConnections, and Quickshell only builds known networks from
+  // that list. An OWE transition-mode network does this between scans: the
+  // in-use access point carries the hidden "_owetm_" SSID, so the profile
+  // for the open SSID looks out of range even while it is connected. Trust
+  // the device's own state then instead of flickering to disconnected.
+  readonly property bool wifiConnected: !!(connectedWifiNetwork || (wifiDevice && wifiDevice.connected))
+  readonly property bool dualConnected: wiredConnected && wifiConnected
+  property string routeKind: ""
+  property int routeGeneration: 0
+  property int routeRequest: -1
+  readonly property string kind: Model.connectionKind(wiredConnected, wifiConnected, routeKind)
+  readonly property string dualDeviceKey: dualConnected
+    ? connectedWiredNames.join(",") + "|" + connectedWifiNames.join(",")
+    : ""
+  onWiredConnectedChanged: if (!wiredConnected) routeKind = wifiConnected ? "wifi" : ""
+  onWifiConnectedChanged: if (!wiredConnected) routeKind = wifiConnected ? "wifi" : ""
+  onDualDeviceKeyChanged: if (dualDeviceKey !== "") refreshRoute()
+  onDualConnectedChanged: {
+    if (!dualConnected) {
+      routeGeneration++
+      routeSettle.stop()
+      routeMonitorRestart.stop()
+      routeKind = wifiConnected ? "wifi" : ""
+    }
   }
   readonly property int signalStrength: kind === "wifi"
     ? Model.connectedSignalStrength(connectedWifiNetwork ? connectedWifiNetwork.signalStrength : 0, activeApSignal)
@@ -509,7 +557,10 @@ Panel {
   // an nmcli read still in flight from before cannot write a stale strength.
   property int activeApSignalGeneration: 0
   property int activeApSignalRequest: -1
-  onKindChanged: if (kind !== "wifi") resetActiveApSignal()
+  onKindChanged: {
+    if (kind !== "wifi") resetActiveApSignal()
+    if (opened && !detailsProc.running) detailsProc.running = true
+  }
 
   // Switching Wi-Fi networks always passes through a non-"wifi" kind (both the
   // device and the old network drop out of the connected state while the new
@@ -585,6 +636,93 @@ Panel {
   onRestrictedChanged: {
     connectionPhraseSwap.stop()
     if (panel.loadedContent) panel.loadedContent.heroMeta.opacity = 1.0
+    if (restricted) clearPublicIp()
+    else if (opened && info.iface) {
+      publicIpForceRefresh = true
+      syncPublicIp(info)
+    }
+  }
+
+  Connections {
+    target: Commons.I18n
+    function onLanguageChanged() {
+      if (root.opened && root.info.iface && !root.restricted) root.syncPublicIp(root.info)
+    }
+  }
+
+  function clearPublicIp() {
+    publicIpRetryTimer.stop()
+    publicIpGeneration++
+    publicIpForceRefresh = false
+    publicIpLookupKey = ""
+    publicIpFetchedAt = 0
+    publicIpRetryCount = 0
+    publicIp = ""
+    publicCountry = ""
+    publicCountryCode = ""
+    publicIpLoading = false
+  }
+
+  function publicIpKeyFor(details) {
+    var d = details || {}
+    return (d.iface || "") + "|" + (d.ip || "") + "|" + Commons.I18n.language
+  }
+
+  function startPublicIpLookup() {
+    publicIpRetryTimer.stop()
+    publicIpGeneration++
+    publicIpLoading = true
+    if (publicIpProc.running) return
+    publicIpRequestGeneration = publicIpGeneration
+    publicIpProc.command = ["omarchy-network-public-ip", "--lang", Commons.I18n.language]
+    publicIpProc.running = true
+  }
+
+  function schedulePublicIpRetry() {
+    if (!opened || restricted || !info.iface) return
+    if (publicIpRetryCount >= publicIpMaxRetries) return
+    publicIpRetryTimer.interval = publicIpRetryBaseMs * Math.pow(2, publicIpRetryCount)
+    publicIpRetryCount++
+    publicIpRetryTimer.restart()
+  }
+
+  function syncPublicIp(details) {
+    if (!opened || restricted || !details || !details.iface) {
+      clearPublicIp()
+      return
+    }
+    var key = publicIpKeyFor(details)
+    var routeChanged = key !== publicIpLookupKey
+    var expired = !publicIpLoading && publicIpFetchedAt > 0
+      && (Date.now() - publicIpFetchedAt) >= publicIpRefreshIntervalMs
+    if (!publicIpForceRefresh && !routeChanged && !expired) return
+    publicIpLookupKey = key
+    publicIpForceRefresh = false
+    if (routeChanged) {
+      publicIpRetryTimer.stop()
+      publicIpFetchedAt = 0
+      publicIpRetryCount = 0
+      publicIp = ""
+      publicCountry = ""
+      publicCountryCode = ""
+    }
+    startPublicIpLookup()
+  }
+
+  function finishPublicIp(raw) {
+    if (!opened || publicIpRequestGeneration !== publicIpGeneration) return
+    var parsed = Model.parsePublicIpInfo(raw)
+    publicIp = parsed.ip
+    publicCountry = parsed.country
+    publicCountryCode = parsed.countryCode
+    if (parsed.ip !== "") {
+      publicIpFetchedAt = Date.now()
+      publicIpRetryCount = 0
+      publicIpRetryTimer.stop()
+    } else {
+      publicIpFetchedAt = 0
+    }
+    publicIpLoading = false
   }
 
   function checkConnectivity() {
@@ -630,7 +768,13 @@ Panel {
   function refresh(scanWifi) {
     checkConnectivity()
     if (scanWifi === undefined) scanWifi = false
+    if (opened) {
+      publicIpRetryTimer.stop()
+      publicIpRetryCount = 0
+      publicIpForceRefresh = true
+    }
     if (!detailsProc.running) detailsProc.running = true
+    if (dualConnected) refreshRoute()
     if (!dnsProc.running) {
       dnsProc.command = ["bash", "-c", root.dnsCommand("") + "; omarchy-region"]
       dnsProc.running = true
@@ -678,6 +822,7 @@ Panel {
     info = next
     updateThroughput(next)
     updatePingLatency(next)
+    syncPublicIp(next)
   }
 
   function updateThroughput(next) {
@@ -884,7 +1029,7 @@ Panel {
     if (actionKind !== "" || wifiAction.running || !network) return
     var ssid = network.name || ""
     actionSsid = ssid
-    switchingNetwork = kind === "connect" && root.kind !== "disconnected"
+    switchingNetwork = kind === "connect" && root.kind === "wifi"
     switchHeldQr = switchingNetwork && canShareWifi
     switchHeldSpeed = switchingNetwork && canRunSpeedTest
     actionKind = kind
@@ -1093,6 +1238,22 @@ Panel {
 
   Component.onCompleted: refresh()
 
+  function refreshRoute() {
+    if (!dualConnected) return
+    if (routeProc.running) {
+      routeSettle.start()
+      return
+    }
+    routeGeneration++
+    routeRequest = routeGeneration
+    routeProc.running = true
+  }
+
+  function finishRoute(raw) {
+    if (routeRequest !== routeGeneration || !dualConnected) return
+    routeKind = Model.parseDefaultRouteKind(raw, connectedWiredNames, connectedWifiNames)
+  }
+
   // Pulls everything we want about the active route's interface in one shot.
   Process {
     id: detailsProc
@@ -1100,6 +1261,78 @@ Panel {
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: root.updateDetails(text)
+    }
+  }
+
+  // Zero-ping main-table default-route lookup active only when both Ethernet
+  // and Wi-Fi are up.
+  Process {
+    id: routeProc
+    command: ["ip", "-4", "route", "show", "default"]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: root.finishRoute(text)
+    }
+  }
+
+  Process {
+    id: routeMonitor
+    command: ["ip", "-4", "monitor", "route"]
+    running: root.dualConnected && !routeMonitorRestart.running
+    onStarted: if (root.dualConnected) root.refreshRoute()
+    onExited: if (root.dualConnected) routeMonitorRestart.restart()
+    stdout: SplitParser {
+      onRead: function(line) {
+        if (Model.isDefaultRouteEvent(line) && !routeSettle.running) routeSettle.start()
+      }
+    }
+  }
+
+  Timer { id: routeMonitorRestart; interval: 1000 }
+  Timer { id: routeSettle; interval: 250; onTriggered: if (root.dualConnected) root.refreshRoute() }
+
+  // Fetches the external public IP and country through the active VPN/proxy.
+  Process {
+    id: publicIpProc
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: root.finishPublicIp(text)
+    }
+    onExited: function(exitCode) {
+      if (root.publicIpRequestGeneration !== root.publicIpGeneration) {
+        if (root.opened && !root.restricted && root.info.iface) {
+          Qt.callLater(function() {
+            if (!root.opened || root.restricted || !root.info.iface || publicIpProc.running) return
+            root.publicIpRequestGeneration = root.publicIpGeneration
+            root.publicIpLoading = true
+            publicIpProc.command = ["omarchy-network-public-ip", "--lang", Commons.I18n.language]
+            publicIpProc.running = true
+          })
+        }
+        return
+      }
+      if (exitCode !== 0) {
+        root.publicIp = ""
+        root.publicCountry = ""
+        root.publicCountryCode = ""
+        root.publicIpFetchedAt = 0
+        root.publicIpLoading = false
+        root.schedulePublicIpRetry()
+        return
+      }
+      root.publicIpLoading = false
+    }
+  }
+
+  // Bounded backoff retry when a transient network or proxy startup failure
+  // interrupts the public IP lookup while the panel remains open.
+  Timer {
+    id: publicIpRetryTimer
+    repeat: false
+    onTriggered: {
+      if (root.opened && !root.restricted && root.info.iface && !publicIpProc.running) {
+        root.startPublicIpLookup()
+      }
     }
   }
 
@@ -1527,6 +1760,7 @@ Panel {
               // The HTTP restriction does not undo association. Show the live
               // SSID even before route/details polling has returned anything.
               if (root.kind === "wifi" && root.connectedWifiNetwork) return root.connectedWifiNetwork.name || "Wi-Fi"
+              if (root.kind === "ethernet" && !root.bandBusy) return Commons.I18n.t("network.ethernet")
               if (root.info.type === "wifi") return root.info.ssid || "Wi-Fi"
               if (root.info.type === "ethernet") return Commons.I18n.t("network.ethernet")
               return root.info.iface || (root.kind === "disconnected" ? Commons.I18n.t("network.disconnected") : Commons.I18n.t("network.noConnection"))
@@ -1603,8 +1837,12 @@ Panel {
 
         GridLayout {
           width: parent.width
-          columns: 4
-          columnSpacing: Style.space(20)
+          // Two label/value pairs a row at the panel's full width; one pair a
+          // row when a narrow screen squeezes it, so a value doesn't run into
+          // its label. The gap is the tighter one, so a wide font still fits
+          // two pairs when the card is full width.
+          columns: panel.contentWidth < Style.space(380) ? 2 : 4
+          columnSpacing: Style.space(12)
           rowSpacing: Style.spacing.labelGap
 
           // Always mounted: these two used to appear a beat after the panel
@@ -1616,7 +1854,7 @@ Panel {
             text: root.formatPingLatency(root.internetPingLatency)
             color: root.hasInternetPing && root.internetPingPacketLoss > 0 ? root.bar.urgent : root.bar.foreground
           }
-          InfoLabel { text: Commons.I18n.t("network.packetLoss") }
+          InfoLabel { Layout.leftMargin: Style.space(8); text: Commons.I18n.t("network.packetLoss") }
           DetailValue {
             text: root.formatPacketLoss(root.internetPingPacketLoss)
             color: root.hasInternetPing && root.internetPingPacketLoss > 0 ? root.bar.urgent : root.bar.foreground
@@ -1624,25 +1862,45 @@ Panel {
 
           InfoLabel { text: Commons.I18n.t("network.receiving") }
           DetailValue { text: root.hasTransferStats ? root.formatRate(root.downloadRate) : "--" }
-          InfoLabel { text: Commons.I18n.t("network.sending") }
+          InfoLabel { Layout.leftMargin: Style.space(8); text: Commons.I18n.t("network.sending") }
           DetailValue { text: root.hasTransferStats ? root.formatRate(root.uploadRate) : "--" }
 
           InfoLabel { text: Commons.I18n.t("network.downloaded") }
           DetailValue { text: root.hasTransferStats ? root.formatBytes(parseFloat(root.info.rx_bytes || "0")) : "--" }
-          InfoLabel { text: Commons.I18n.t("network.uploaded") }
+          InfoLabel { Layout.leftMargin: Style.space(8); text: Commons.I18n.t("network.uploaded") }
           DetailValue { text: root.hasTransferStats ? root.formatBytes(parseFloat(root.info.tx_bytes || "0")) : "--" }
 
           InfoLabel { text: Commons.I18n.t("network.ipAddress") }
           DetailValue {
+            Layout.columnSpan: 3
             text: root.info.ip || "--"
             copyable: !!root.info.ip
             tooltipText: Commons.I18n.t("network.copyIp")
           }
           InfoLabel { text: Commons.I18n.t("network.gateway") }
           DetailValue {
+            Layout.columnSpan: 3
             text: root.info.gateway || "--"
             copyable: !!root.info.gateway
             tooltipText: Commons.I18n.t("network.copyGateway")
+          }
+
+          InfoLabel { text: Commons.I18n.t("network.publicIp") }
+          DetailValue {
+            Layout.columnSpan: 3
+            elide: Text.ElideMiddle
+            text: root.publicIp !== "" ? root.publicIp : (root.publicIpLoading ? Commons.I18n.t("network.lookingUp") : "--")
+            copyable: root.publicIp !== ""
+            tooltipText: Commons.I18n.t("network.copyPublicIp")
+          }
+
+          InfoLabel { text: Commons.I18n.t("network.country") }
+          DetailValue {
+            Layout.columnSpan: 3
+            elide: Text.ElideRight
+            text: root.publicCountryDisplay !== "" ? root.publicCountryDisplay : (root.publicIpLoading ? Commons.I18n.t("network.lookingUp") : "--")
+            copyable: root.publicCountryDisplay !== ""
+            tooltipText: Commons.I18n.t("network.copyCountry")
           }
         }
       }
@@ -2340,7 +2598,9 @@ Panel {
     property string tooltipText: Commons.I18n.t("network.copyToClipboard")
 
     Layout.fillWidth: true
+    Layout.minimumWidth: 0
     horizontalAlignment: Text.AlignRight
+    elide: Text.ElideRight
 
     MouseArea {
       id: valueMouse

@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Layouts
 import Quickshell
 import Quickshell.Io
 import Quickshell.Networking
@@ -121,6 +122,7 @@ Panel {
   property bool savingLocationQueryStarted: false
   property var locationSuggestions: []
   property int suggestionIndex: 0
+  property string suggestionsQuery: ""
   property string geocodePendingQuery: ""
   property string geocodeActiveQuery: ""
 
@@ -137,7 +139,8 @@ Panel {
   readonly property var forecastDays: buildForecastDays()
   readonly property string reportCountry: areaInfo && areaInfo.country && areaInfo.country[0] ? areaInfo.country[0].value : ""
 
-  readonly property bool useImperial: Model.shouldUseImperial(setting("unit", ""), Qt.locale().name, reportCountry)
+  readonly property string unitLocale: Model.measurementLocale(Quickshell.env("LC_ALL"), Quickshell.env("LC_MEASUREMENT"), Qt.locale().name)
+  readonly property bool useImperial: Model.shouldUseImperial(setting("unit", ""), unitLocale, reportCountry)
 
   // Auto-refresh interval in minutes; clamped to a sane minimum.
   readonly property int refreshMinutes: Math.max(1, parseInt(setting("refreshMinutes", 15), 10) || 15)
@@ -216,12 +219,16 @@ Panel {
     savingLocationQueryStarted = false
     locationSuggestions = []
     suggestionIndex = 0
+    suggestionsQuery = ""
+    geocodePendingQuery = ""
+    geocodeDebounce.stop()
     Qt.callLater(function() {
       var locationField = root.locationInput()
-      if (!locationField) return
+      if (!locationField || !root.editingLocation) return
       locationField.text = root.configuredLocation
       locationField.selectAll()
       locationField.forceActiveFocus()
+      if (locationField.text.trim().length >= 2) geocodeDebounce.restart()
     })
   }
 
@@ -230,6 +237,9 @@ Panel {
     savingLocation = false
     savingLocationQueryStarted = false
     locationSuggestions = []
+    suggestionIndex = 0
+    suggestionsQuery = ""
+    geocodePendingQuery = ""
     geocodeDebounce.stop()
     Qt.callLater(function() { if (panel.loadedContent) panel.loadedContent.forceActiveFocus() })
   }
@@ -237,11 +247,13 @@ Panel {
   function commitLocation() {
     var locationField = root.locationInput()
     if (!locationField) return
-    var location = Model.locationCommit(locationField.text, locationSuggestions, suggestionIndex)
+    var location = Model.locationCommit(locationField.text, locationSuggestions, suggestionIndex, suggestionsQuery)
     if (location.name === "") {
       clearLocation()
       return
     }
+    geocodeDebounce.stop()
+    geocodePendingQuery = ""
     savingLocation = true
     savingLocationQueryStarted = false
     configuredLocationState = {
@@ -259,6 +271,8 @@ Panel {
 
   function pickSuggestion(suggestion) {
     if (!suggestion) return
+    geocodeDebounce.stop()
+    geocodePendingQuery = ""
     savingLocation = true
     savingLocationQueryStarted = false
     configuredLocationState = {
@@ -290,6 +304,9 @@ Panel {
     var query = locationField ? locationField.text.trim() : ""
     if (query.length < 2) {
       locationSuggestions = []
+      suggestionsQuery = ""
+      suggestionIndex = 0
+      geocodePendingQuery = ""
       return
     }
     geocodePendingQuery = query
@@ -297,6 +314,7 @@ Panel {
   }
 
   function startGeocode() {
+    if (!editingLocation || savingLocation || geocodePendingQuery.length < 2) return
     geocodeActiveQuery = geocodePendingQuery
     geocodeProc.command = ["curl", "-fsS", "--max-time", "5", "-A", root.openMeteoUserAgent,
       "https://geocoding-api.open-meteo.com/v1/search?name=" + encodeURIComponent(geocodeActiveQuery) + "&count=5&language=en&format=json"]
@@ -447,9 +465,20 @@ Panel {
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
-        root.locationSuggestions = root.editingLocation ? Model.parseGeocodingResults(text) : []
+        var locationField = root.locationInput()
+        var currentQuery = locationField ? locationField.text.trim() : ""
+        if (root.editingLocation && !root.savingLocation && currentQuery.length >= 2 && root.geocodeActiveQuery === currentQuery) {
+          root.locationSuggestions = Model.parseGeocodingResults(text)
+          root.suggestionsQuery = root.geocodeActiveQuery
+        } else {
+          root.locationSuggestions = []
+          root.suggestionsQuery = ""
+        }
         root.suggestionIndex = 0
-        if (root.geocodePendingQuery !== root.geocodeActiveQuery) Qt.callLater(root.startGeocode)
+        if (root.editingLocation && !root.savingLocation && root.geocodePendingQuery.length >= 2
+            && root.geocodePendingQuery === currentQuery && root.geocodePendingQuery !== root.geocodeActiveQuery) {
+          Qt.callLater(root.startGeocode)
+        }
       }
     }
   }
@@ -541,12 +570,19 @@ Panel {
     // popup follows wherever the widget is placed.
     centerOnBar: false
     focusTarget: panel.loadedContent
-    contentWidth: panel.fittedContentWidth(Style.space(480))
+    contentWidth: panel.fittedContentWidth(Math.max(
+      Style.space(480),
+      (panel.loadedContent ? Math.ceil(panel.loadedContent.implicitWidth) : 0)
+        + 2 * panel.padding + Border.left(panel.borderSpec) + Border.right(panel.borderSpec)
+    ))
     contentHeight: panel.fittedContentHeight(panel.loadedContentHeight)
 
     content: PanelKeyCatcher {
       id: keyCatcher
       property alias locationField: locationField
+      implicitWidth: Math.max(weatherHero.naturalWidth,
+                              forecastRow.implicitWidth + 2 * weatherHero.inset,
+                              fetchingLabel.implicitWidth)
       implicitHeight: weatherColumn.implicitHeight
       anchors.fill: parent
       blocked: root.editingLocation
@@ -568,32 +604,42 @@ Panel {
           width: weatherScroll.width
           spacing: Style.space(14)
 
-      // ---- Hero row: big icon + temp on the left; location and stats stacked on the right.
       Item {
+        id: weatherHero
         width: parent.width
-        height: Math.max(heroLeft.height, heroRight.height)
+        readonly property int inset: Style.space(16)
+        readonly property int columnGap: Style.space(20)
+        readonly property real locationWidth: locationName.implicitWidth + locationIcon.implicitWidth + locationRow.spacing
+        readonly property real detailWidth: Math.max(root.current ? Math.ceil(weatherStats.naturalWidth) + 2 : 0,
+                                                    root.editingLocation ? Style.space(216) : locationWidth)
+        readonly property real naturalWidth: heroLeft.naturalWidth + columnGap + detailWidth + 2 * inset
+        readonly property bool stacked: naturalWidth > width
+        height: stacked ? heroLeft.height + Style.space(10) + heroRight.height
+                        : Math.max(heroLeft.height, heroRight.height)
 
         Row {
           id: heroLeft
-          anchors.left: parent.left
-          anchors.leftMargin: Style.space(16)
-          anchors.verticalCenter: parent.verticalCenter
+          readonly property real naturalWidth: heroIcon.implicitWidth + spacing + tempBig.implicitWidth
+                                              + temperatureReading.spacing + tempUnitLabel.implicitWidth
+          x: Commons.I18n.rightToLeft ? parent.width - width - weatherHero.inset : weatherHero.inset
+          y: weatherHero.stacked ? 0 : (parent.height - height) / 2
           spacing: Style.space(16)
 
           Text {
             id: heroIcon
             textFormat: Text.PlainText
             anchors.verticalCenter: parent.verticalCenter
-            anchors.verticalCenterOffset: 5
+            anchors.verticalCenterOffset: Style.space(5)
             text: root.label || "—"
             color: root.bar.foreground
             font.family: root.bar.fontFamily
             // Decorative condition emoji; intentionally larger than the
-            // Style.font.* scale's displayLarge (28).
-            font.pixelSize: 64
+            // Style.font.* scale's displayLarge (28), scaled with fontBaseSize.
+            font.pixelSize: Style.fontPx(64 / 12)
           }
 
           Row {
+            id: temperatureReading
             anchors.verticalCenter: parent.verticalCenter
             spacing: Style.space(2)
             // A reading and its unit ("13 °C") stay in that order in a
@@ -606,13 +652,14 @@ Panel {
               text: root.reportTempNum || "—"
               color: root.bar.foreground
               font.family: root.bar.fontFamily
-              // Hero temperature read-out; deliberately oversized, outside
-              // the Style.font.* scale.
-              font.pixelSize: 56
+              // Hero temperature read-out; deliberately oversized, scaled with
+              // fontBaseSize so it never crowds the stats as the card shrinks.
+              font.pixelSize: Style.fontPx(56 / 12)
               font.bold: true
             }
             Text {
               textFormat: Text.PlainText
+              id: tempUnitLabel
               text: root.current ? root.tempUnit : ""
               color: root.bar.foreground
               font.family: root.bar.fontFamily
@@ -625,14 +672,16 @@ Panel {
 
         Column {
           id: heroRight
-          width: Math.max(Style.space(190), weatherStats.implicitWidth)
-          anchors.right: parent.right
-          anchors.rightMargin: Style.space(20)
-          anchors.verticalCenter: parent.verticalCenter
+          width: Math.max(0, Math.min(weatherHero.detailWidth, parent.width - 2 * weatherHero.inset))
+          x: weatherHero.stacked === Commons.I18n.rightToLeft
+             ? parent.width - width - weatherHero.inset : weatherHero.inset
+          y: weatherHero.stacked ? heroLeft.height + Style.space(10) : (parent.height - height) / 2
           spacing: Style.space(12)
 
           Row {
+            id: locationRow
             visible: !root.editingLocation && root.reportLocation !== ""
+            width: parent.width
             spacing: Style.space(6)
 
             TapHandler {
@@ -643,6 +692,7 @@ Panel {
             }
 
             Text {
+              id: locationIcon
               text: ""  // nf-fa-map_marker
               color: Qt.darker(root.bar.foreground, 1.4)
               font.family: root.bar.fontFamily
@@ -650,8 +700,11 @@ Panel {
               anchors.verticalCenter: parent.verticalCenter
             }
             Text {
+              id: locationName
               textFormat: Text.PlainText
               text: (root.reportLocation || "").toUpperCase()
+              width: Math.min(implicitWidth, Math.max(0, heroRight.width - locationIcon.width - parent.spacing))
+              elide: Text.ElideRight
               color: Qt.darker(root.bar.foreground, 1.4)
               font.family: root.bar.fontFamily
               font.pixelSize: Style.font.body
@@ -670,7 +723,21 @@ Panel {
             foreground: root.bar.foreground
             font.family: root.bar.fontFamily
 
-            onTextChanged: if (root.editingLocation && !root.savingLocation) geocodeDebounce.restart()
+            onTextChanged: {
+              if (!root.editingLocation || root.savingLocation) return
+              var trimmed = text.trim()
+              if (trimmed !== root.suggestionsQuery) {
+                root.locationSuggestions = []
+                root.suggestionsQuery = ""
+                root.suggestionIndex = 0
+              }
+              if (trimmed !== root.geocodePendingQuery)
+                root.geocodePendingQuery = ""
+              if (trimmed.length < 2)
+                geocodeDebounce.stop()
+              else
+                geocodeDebounce.restart()
+            }
 
             Keys.onPressed: function(event) {
               if (event.key === Qt.Key_Escape) {
@@ -736,12 +803,16 @@ Panel {
             }
           }
 
-          Row {
+          Flow {
             id: weatherStats
             visible: !!root.current
-            spacing: Style.space(36)
+            width: parent.width
+            spacing: Style.space(24)
+            readonly property real naturalWidth: feelsStat.implicitWidth + windStat.implicitWidth
+                                                + humidityStat.implicitWidth + 2 * spacing
 
             Column {
+              id: feelsStat
               spacing: Style.space(5)
               Text {
                 text: Commons.I18n.t("weather.feels")
@@ -761,6 +832,7 @@ Panel {
             }
 
             Column {
+              id: windStat
               spacing: Style.space(5)
               Text {
                 text: Commons.I18n.t("weather.wind")
@@ -780,6 +852,7 @@ Panel {
             }
 
             Column {
+              id: humidityStat
               spacing: Style.space(5)
               Text {
                 text: Commons.I18n.t("weather.humid")
@@ -855,7 +928,10 @@ Panel {
       }
 
       Text {
+        id: fetchingLabel
         visible: !root.current
+        width: Math.min(implicitWidth, parent.width)
+        wrapMode: Text.Wrap
         text: Commons.I18n.t("weather.fetching")
         textFormat: Text.PlainText
         color: Qt.darker(root.bar.foreground, 1.5)

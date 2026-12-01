@@ -33,11 +33,13 @@ source = source.replace('import Quickshell.Networking', 'import Quickshell.Netwo
 source = source.replace(/\bNetworking\./g, 'NetworkMock.')
 // The panel's content is built lazily, so its private IDs are exposed from
 // the content root and mirrored on the panel once the test builds it.
+source = source.replace('        GridLayout {\n', '        GridLayout {\n          id: detailsGrid\n')
 source = source.replace('      id: keyCatcher\n', `      id: keyCatcher
       property alias testButton: portalAction
       property alias testTitle: heroSsid
       property alias testBandRow: bandRow
       property alias testNetworkList: networkList
+      property alias testDetailsGrid: detailsGrid
 `)
 source = source.replace('  id: root', `  id: root
   function testEnsureContent() { return panel.ensureContent() }
@@ -45,6 +47,7 @@ source = source.replace('  id: root', `  id: root
   readonly property Item testButton: panel.loadedContent ? panel.loadedContent.testButton : null
   readonly property Item testBandRow: panel.loadedContent ? panel.loadedContent.testBandRow : null
   readonly property Item testNetworkList: panel.loadedContent ? panel.loadedContent.testNetworkList : null
+  readonly property Item testDetailsGrid: panel.loadedContent ? panel.loadedContent.testDetailsGrid : null
   readonly property Item testKeys: panel.loadedContent
   readonly property Item testMeta: panel.loadedContent ? panel.loadedContent.heroMeta : null
   readonly property Item testTitle: panel.loadedContent ? panel.loadedContent.testTitle : null
@@ -56,7 +59,7 @@ fs.writeFileSync(`${stage}/network/Panel.qml`, source)
 JS
   printf '#!/bin/bash\nexit 0\n' >"$stage/bin/noop"
   chmod +x "$stage/bin/noop"
-  for command in omarchy-dns omarchy-network-band; do
+  for command in omarchy-dns omarchy-network-band omarchy-network-public-ip; do
     ln -s noop "$stage/bin/$command"
   done
   # Preview uses only synthetic details, never the host's SSID or addresses.
@@ -75,6 +78,8 @@ run_panel() {
   output=$(HOME="$stage/home" OMARCHY_PATH="$ROOT" PATH="$stage/bin:$PATH" \
     NETWORK_TEST_BROWSER_LOG="$stage/browser.log" NETWORK_TEST_NMCLI_LOG="$stage/nmcli.log" \
     NETWORK_TEST_WIFI_LOG="$stage/wifi.log" \
+    NETWORK_TEST_ROUTE_FILE="${NETWORK_TEST_ROUTE_FILE:-}" \
+    NETWORK_TEST_ROUTE_EVENTS="${NETWORK_TEST_ROUTE_EVENTS:-}" \
     timeout 30 quickshell -p "$stage" --no-color 2>&1) || fail "$1 fixture exits cleanly" "$output"
   [[ $output == *"RESULT pass"* ]] || fail "$1 runtime assertions pass" "$output"
   if rg -q 'RESULT fail|ReferenceError|TypeError|Error:|Unable to assign|Binding loop' <<<"$output"; then
@@ -119,3 +124,106 @@ grep -qx "connect --interface test-wifi -- Cafe" "$stage/wifi.log" ||
 grep -q "Home" "$stage/wifi.log" &&
   fail "network panel does not spawn omarchy-network-wifi for an already-connected SSID" "$(cat "$stage/wifi.log")"
 pass "network rows follow connects, drops, saves and forgets made outside the panel, with the cursor on its network"
+
+stage_panel details-layout
+run_panel "network details layout"
+pass "network details grid keeps labels and values separated and renders IP/Gateway in full"
+
+stage_panel dual-interface
+printf 'ethernet\n' >"$stage/route.state"
+: >"$stage/route.events"
+cat >"$stage/bin/omarchy-network-status" <<'SH'
+#!/bin/bash
+mode=$(cat "$NETWORK_TEST_ROUTE_FILE" 2>/dev/null || echo ethernet)
+if [[ $mode == "wifi" ]]; then
+  printf 'type\twifi\niface\ttest-wifi\nssid\tOfficeWiFi\nip\t192.0.2.20\ngateway\t192.0.2.1\n'
+else
+  printf 'type\tethernet\niface\ttest-eth\nip\t192.0.2.10\ngateway\t192.0.2.1\nspeed\t1000\n'
+fi
+SH
+chmod +x "$stage/bin/omarchy-network-status"
+cat >"$stage/bin/ip" <<'SH'
+#!/bin/bash
+if [[ $1 == "-4" && $2 == "monitor" && $3 == "route" ]]; then
+  exec tail -n +1 -s 0.05 -F "$NETWORK_TEST_ROUTE_EVENTS" 2>/dev/null
+fi
+if [[ $1 == "-4" && $2 == "route" && $3 == "show" && $4 == "default" ]]; then
+  mode=$(cat "$NETWORK_TEST_ROUTE_FILE" 2>/dev/null || echo ethernet)
+  if [[ $mode == "wifi" ]]; then
+    printf 'default via 192.0.2.1 dev test-wifi metric 600\ndefault via 192.0.2.1 dev test-eth metric 20100\n'
+  elif [[ $mode == "vpn-eth" ]]; then
+    printf 'default dev tailscale0 scope link metric 50\ndefault via 192.0.2.1 dev test-eth metric 100\ndefault via 192.0.2.1 dev test-wifi metric 600\n'
+  else
+    printf 'default via 192.0.2.1 dev test-eth metric 100\ndefault via 192.0.2.1 dev test-wifi metric 600\n'
+  fi
+  exit 0
+fi
+exec /usr/bin/ip "$@"
+SH
+chmod +x "$stage/bin/ip"
+cat >"$stage/bin/test-set-route" <<'SH'
+#!/bin/bash
+printf '%s\n' "$1" >"$NETWORK_TEST_ROUTE_FILE"
+if [[ ${2:-} == "notify" ]]; then
+  printf 'default via 192.0.2.1 dev %s\n' "$1" >>"$NETWORK_TEST_ROUTE_EVENTS"
+elif [[ ${2:-} == "noise" ]]; then
+  printf '10.0.0.0/24 dev docker0 proto kernel\ndefault dev tailscale0 table 52\n' >>"$NETWORK_TEST_ROUTE_EVENTS"
+fi
+SH
+chmod +x "$stage/bin/test-set-route"
+NETWORK_TEST_ROUTE_FILE="$stage/route.state" NETWORK_TEST_ROUTE_EVENTS="$stage/route.events" run_panel "network dual interface"
+pass "network keeps Ethernet hero during Wi-Fi connect and follows active route when both links are up"
+
+stage_panel public-ip
+rm -f "$stage/bin/omarchy-network-status" "$stage/bin/omarchy-network-public-ip"
+printf 'connected1\n' >"$stage/route-mode"
+: >"$stage/pubip.log"
+cat >"$stage/bin/omarchy-network-status" <<'SH'
+#!/bin/bash
+mode=$(cat "$NETWORK_TEST_ROUTE_MODE" 2>/dev/null || true)
+case "$mode" in
+  connected1)
+    printf 'type\twifi\niface\ttest-wifi\nssid\tHome\nip\t192.0.2.10\ngateway\t192.0.2.1\n'
+    ;;
+  connected2)
+    printf 'type\tethernet\niface\tvpn0\nip\t10.10.0.2\ngateway\t\n'
+    ;;
+  offline)
+    ;;
+esac
+SH
+cat >"$stage/bin/omarchy-network-public-ip" <<'SH'
+#!/bin/bash
+printf '%s\n' "$*" >> "$NETWORK_TEST_PUBIP_LOG"
+count=$(wc -l < "$NETWORK_TEST_PUBIP_LOG")
+case $count in
+  1)
+    printf 'ip\t198.51.100.1\ncountry_code\tUS\ncountry\tUnited States\n'
+    ;;
+  2)
+    printf 'ip\t203.0.113.77\ncountry_code\tNL\ncountry\tNetherlands\n'
+    ;;
+  3)
+    sleep 0.4
+    printf 'ip\t198.51.100.99\ncountry_code\tXX\ncountry\tStaleLand\n'
+    ;;
+  4)
+    printf 'ip\t203.0.113.42\ncountry_code\tDE\ncountry\tGermany\n'
+    ;;
+  5)
+    exit 1
+    ;;
+  6)
+    printf 'ip\t198.51.100.88\ncountry_code\tJP\ncountry\tJapan\n'
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+SH
+chmod +x "$stage/bin/omarchy-network-status" "$stage/bin/omarchy-network-public-ip"
+NETWORK_TEST_ROUTE_MODE="$stage/route-mode" NETWORK_TEST_PUBIP_LOG="$stage/pubip.log" \
+  run_panel "network public IP"
+(( $(wc -l < "$stage/pubip.log") == 6 )) ||
+  fail "network public IP ran exactly 6 probes without duplicate polling" "$(cat "$stage/pubip.log")"
+pass "network panel fetches public IP and country on demand, refreshes after TTL expiry, retries transient failures, discards stale probes, and clears offline state"
