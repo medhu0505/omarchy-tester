@@ -1,11 +1,13 @@
 import QtQuick
 import Quickshell
+import Quickshell.Hyprland
 import Quickshell.Io
 import Quickshell.Services.Pam
 import Quickshell.Wayland
 import qs.Commons
 import qs.Commons as Commons
 import "FingerprintModel.js" as FingerprintModel
+import "KeyboardLayoutModel.js" as KeyboardLayoutModel
 
 Item {
   id: root
@@ -47,6 +49,7 @@ Item {
   // Outputs the lock last saw, so only a display arriving counts as a wake.
   property int knownScreenCount: 0
   property bool previewVisible: false
+  property bool previewRequested: false
   property string enteredPassword: ""
   property string pendingPassword: ""
   property string failureMessage: ""
@@ -54,11 +57,17 @@ Item {
   property string backgroundPath: ""
   property string videoPosterPath: ""
   property int backgroundVersion: 0
+  // The layout being typed in, shown under the field when there is more than one.
+  property string keyboardLayout: ""
+  property bool multipleKeyboardLayouts: false
+  property string switchedKeyboardName: ""
+  property bool keyboardLayoutRefreshPending: false
   // The wallpaper file's mtime and size. The lock caches its wallpaper by
   // version, so a file overwritten in place must bump the version too.
   property string backgroundSignature: ""
   property string lastEvent: "init"
   property string lastEventAt: ""
+  property double initialBlankDeadlineMs: 0
   readonly property bool videoBackground: Util.isVideoPath(backgroundPath)
   property bool strandedLock: false
   property bool strandedLockResolved: false
@@ -161,6 +170,24 @@ Item {
     posterProc.running = true
   }
 
+  // Read only while the lock is up: an idle shell starts no processes.
+  function refreshKeyboardLayout() {
+    if (keyboardLayoutProc.running) {
+      keyboardLayoutRefreshPending = true
+      return
+    }
+
+    keyboardLayoutRefreshPending = false
+    keyboardLayoutProc.running = true
+  }
+
+  // A keyboard named by a switch before this opening may have moved since,
+  // unseen while unlocked, so each opening starts from a fresh reading.
+  function readKeyboardLayoutAfresh() {
+    switchedKeyboardName = ""
+    refreshKeyboardLayout()
+  }
+
   function refreshFingerprintStatus() {
     if (!fingerprintCheckProc.running) fingerprintCheckProc.running = true
   }
@@ -230,13 +257,16 @@ Item {
 
     resetAuthenticationState()
     lockRequested = true
-    armBlankTimer()
+    // A new lock can start before a slow display has finished waking.
+    initialBlankDeadlineMs = Date.now() + idleBlankTimer.initialMs
+    armBlankTimer(idleBlankTimer.initialMs)
     logEvent("lock-requested")
     queueSessionLock()
 
     Qt.callLater(function() {
       root.refreshBackground()
       root.refreshFingerprintStatus()
+      root.readKeyboardLayoutAfresh()
     })
 
     return true
@@ -246,6 +276,7 @@ Item {
     if (!root.currentlyLocked()) return
 
     lockRequested = false
+    initialBlankDeadlineMs = 0
     pendingSessionLock = false
     sessionLockStabilizeTimer.stop()
     pendingSessionLockTimer.stop()
@@ -258,7 +289,9 @@ Item {
   }
 
   function armBlankTimer(delayMs) {
-    idleBlankTimer.interval = delayMs || idleBlankTimer.idleMs
+    var interval = delayMs || idleBlankTimer.idleMs
+    var initialRemainingMs = initialBlankDeadlineMs - Date.now()
+    idleBlankTimer.interval = Math.max(interval, initialRemainingMs)
     idleBlankTimer.armedAt = Date.now()
     idleBlankTimer.restart()
   }
@@ -357,7 +390,19 @@ Item {
     armFingerprintRetry(FingerprintModel.MATCH_RETRY_MS)
   }
 
+  // The panel may only go dark under a lock surface the compositor holds on a
+  // real output. While the lock is still pending there is nothing to wake to,
+  // so a blank left the session locked on a dark panel with only the power
+  // button as a way out (#20487).
+  function canBlank() {
+    return lockRequested && sessionLock.secure && hasRealScreen()
+  }
+
   function runBlank() {
+    if (!canBlank()) {
+      if (lastEvent !== "blank-held: no-lock-surface") logEvent("blank-held: no-lock-surface")
+      return
+    }
     pauseFingerprint()
     if (!blankProcess.running) blankProcess.running = true
   }
@@ -476,6 +521,51 @@ Item {
     }
   }
 
+  // A switch on the lock screen raises activelayout, naming the keyboard that
+  // switched, and that is the keyboard being typed on. omarchy-system-lock
+  // resets the seat to its first layout just after the lock, which lands here too.
+  Connections {
+    target: Hyprland
+    enabled: root.locked || root.previewVisible
+    function onRawEvent(event) {
+      if (!event || !event.name) return
+      const name = String(event.name)
+      if (name === "activelayout") {
+        const named = KeyboardLayoutModel.eventKeyboardName(event)
+        if (named) root.switchedKeyboardName = named
+      }
+      if (name.indexOf("activelayout") !== -1 || name === "configreloaded") root.refreshKeyboardLayout()
+    }
+  }
+
+  // Hyprland raises no event when a keyboard is plugged in or unplugged, and the
+  // one the label names may be the one that left.
+  Connections {
+    target: InputDevices
+    enabled: root.locked || root.previewVisible
+    function onChanged() { root.refreshKeyboardLayout() }
+  }
+
+  Process {
+    id: keyboardLayoutProc
+    command: ["hyprctl", "-j", "devices"]
+    onRunningChanged: if (!running && root.keyboardLayoutRefreshPending) root.refreshKeyboardLayout()
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        let keyboards
+        try {
+          keyboards = JSON.parse(text || "{}").keyboards
+        } catch (e) {
+          return
+        }
+        const layout = KeyboardLayoutModel.activeLayout(keyboards, root.switchedKeyboardName)
+        root.keyboardLayout = layout.name
+        root.multipleKeyboardLayouts = layout.multiple
+      }
+    }
+  }
+
   WlSessionLock {
     id: sessionLock
 
@@ -487,6 +577,9 @@ Item {
         root.pendingSessionLock = false
         sessionLockStabilizeTimer.stop()
         pendingSessionLockTimer.stop()
+        // A blank held back while the lock was pending gets a fresh run-up now
+        // that there is a surface to wake to.
+        if (root.lockRequested && !idleBlankTimer.running) root.armBlankTimer()
         root.startFingerprint()
       }
     }
@@ -512,10 +605,6 @@ Item {
 
     WlSessionLockSurface {
       id: lockSurface
-      // Right-to-left languages read this window mirrored.
-      Binding { target: lockSurface.contentItem; property: "LayoutMirroring.enabled"; value: Commons.I18n.rightToLeft }
-      Binding { target: lockSurface.contentItem; property: "LayoutMirroring.childrenInherit"; value: true }
-
       color: Commons.Color.background
 
       LockView {
@@ -532,6 +621,8 @@ Item {
         authenticatingPassword: root.authenticatingPassword
         failureMessage: root.failureMessage
         failedAttempts: root.failedAttempts
+        keyboardLayout: root.keyboardLayout
+        multipleKeyboardLayouts: root.multipleKeyboardLayouts
         inputEnabled: root.lockRequested
         loadBackground: root.locked
         passwordText: root.enteredPassword
@@ -544,42 +635,45 @@ Item {
     }
   }
 
-  PanelWindow {
-    id: previewWindow
-    // Right-to-left languages read this window mirrored.
-    Binding { target: previewWindow.contentItem; property: "LayoutMirroring.enabled"; value: Commons.I18n.rightToLeft }
-    Binding { target: previewWindow.contentItem; property: "LayoutMirroring.childrenInherit"; value: true }
+  Loader {
+    active: root.previewRequested || root.previewVisible
+    sourceComponent: Component {
+      PanelWindow {
+        id: previewWindow
+        visible: root.previewVisible
+        anchors { top: true; bottom: true; left: true; right: true }
+        color: "transparent"
+        WlrLayershell.namespace: "omarchy-lock-preview"
+        WlrLayershell.layer: WlrLayer.Overlay
+        WlrLayershell.keyboardFocus: WlrKeyboardFocus.Exclusive
+        exclusionMode: ExclusionMode.Ignore
 
-    visible: root.previewVisible
-    anchors { top: true; bottom: true; left: true; right: true }
-    color: "transparent"
-    WlrLayershell.namespace: "omarchy-lock-preview"
-    WlrLayershell.layer: WlrLayer.Overlay
-    WlrLayershell.keyboardFocus: WlrKeyboardFocus.Exclusive
-    exclusionMode: ExclusionMode.Ignore
+        LockView {
+          anchors.fill: parent
+          readonly property var wallpaperRequest: root.lockWallpaperRequest(previewWindow.screen, width, height)
+          backgroundPath: root.backgroundPath
+          videoPosterPath: root.videoPosterPath
+          backgroundVersion: wallpaperRequest.version
+          backgroundVersionPrefix: wallpaperRequest.versionPrefix
+          wallpaperDecodeSize: Qt.size(wallpaperRequest.width, wallpaperRequest.height)
+          fingerprintConfigured: root.fingerprintConfigured || root.fingerprintUnavailable
+          fingerprintUnavailable: root.fingerprintUnavailable
+          authenticatingPassword: false
+          failureMessage: ""
+          failedAttempts: 0
+          keyboardLayout: root.keyboardLayout
+          multipleKeyboardLayouts: root.multipleKeyboardLayouts
+          inputEnabled: false
+          loadBackground: root.previewVisible
+          passwordText: ""
+        }
 
-    LockView {
-      anchors.fill: parent
-      readonly property var wallpaperRequest: root.lockWallpaperRequest(previewWindow.screen, width, height)
-      backgroundPath: root.backgroundPath
-      videoPosterPath: root.videoPosterPath
-      backgroundVersion: wallpaperRequest.version
-      backgroundVersionPrefix: wallpaperRequest.versionPrefix
-      wallpaperDecodeSize: Qt.size(wallpaperRequest.width, wallpaperRequest.height)
-      fingerprintConfigured: root.fingerprintConfigured || root.fingerprintUnavailable
-      fingerprintUnavailable: root.fingerprintUnavailable
-      authenticatingPassword: false
-      failureMessage: ""
-      failedAttempts: 0
-      inputEnabled: false
-      loadBackground: root.previewVisible
-      passwordText: ""
-    }
-
-    MouseArea {
-      anchors.fill: parent
-      acceptedButtons: Qt.LeftButton | Qt.RightButton
-      onClicked: root.previewVisible = false
+        MouseArea {
+          anchors.fill: parent
+          acceptedButtons: Qt.LeftButton | Qt.RightButton
+          onClicked: root.previewVisible = false
+        }
+      }
     }
   }
 
@@ -847,10 +941,13 @@ Item {
     // panel lights (on NVIDIA it waits out a VT switch and a modeset), so the
     // idle run-up blanked the lock just as it appeared.
     readonly property int resumeMs: 15000
+    // The lock may start while the display is still waking from the greeter.
+    readonly property int initialMs: 15000
     interval: idleMs
     repeat: false
     property double armedAt: 0
     onTriggered: {
+      root.initialBlankDeadlineMs = 0
       // A countdown frozen by suspend fires right after resume, which would
       // blank the freshly woken unlock screen under the user. Wall-clock time
       // exposes the gap: take a fresh run-up instead of blanking.
@@ -997,6 +1094,8 @@ Item {
     function preview(): string {
       root.refreshBackground()
       root.refreshFingerprintStatus()
+      root.readKeyboardLayoutAfresh()
+      root.previewRequested = true
       root.previewVisible = true
       return "ok"
     }

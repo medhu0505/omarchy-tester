@@ -1,4 +1,6 @@
 import QtQuick
+import Quickshell
+import Quickshell.Io
 import QtQuick.Effects
 import qs.Commons
 import qs.Commons as Commons
@@ -6,6 +8,27 @@ import qs.Ui
 
 Item {
   id: root
+
+  property bool showTouchKeyboard: false
+
+  // Right-to-left languages read the lock screen mirrored. This is the view,
+  // not the session-lock surface: mirroring that surface breaks the lock.
+  LayoutMirroring.enabled: Commons.I18n.rightToLeft
+  LayoutMirroring.childrenInherit: true
+
+  FileView {
+    id: touchKeyboardOption
+    path: (Quickshell.env("XDG_CONFIG_HOME") || Quickshell.env("HOME") + "/.config") + "/omarchy/lock-touch-keyboard"
+    preload: true
+    printErrors: false
+  }
+
+  function openTouchKeyboard() {
+    if (!inputEnabled || authenticatingPassword || !touchKeyboardOption.loaded) return
+    wakeRequested()
+    forcePasswordFocus()
+    showTouchKeyboard = true
+  }
 
   property string backgroundPath: ""
   property string videoPosterPath: ""
@@ -17,6 +40,8 @@ Item {
   property bool authenticatingPassword: false
   property string failureMessage: ""
   property int failedAttempts: 0
+  property string keyboardLayout: ""
+  property bool multipleKeyboardLayouts: false
   property bool inputEnabled: true
   property bool loadBackground: true
   property string passwordText: ""
@@ -93,6 +118,7 @@ Item {
     }
   }
   onInputEnabledChanged: {
+    if (!inputEnabled) showTouchKeyboard = false
     if (inputEnabled) Qt.callLater(forcePasswordFocus)
   }
 
@@ -158,9 +184,10 @@ Item {
 
     BorderSurface {
       id: inputField
-      width: root.fieldWidth
+      width: Math.min(root.fieldWidth, parent.width)
       height: root.fieldHeight
       anchors.centerIn: parent
+      anchors.verticalCenterOffset: touchKeyboard.visible ? -touchKeyboard.height / 2 : 0
       color: Commons.Color.lock.background
       borderSpec: root.inputBorderSpec
       radius: Style.cornerRadius
@@ -183,6 +210,10 @@ Item {
 
       TextInput {
         id: passwordInput
+        TapHandler {
+          acceptedDevices: PointerDevice.TouchScreen | PointerDevice.Stylus
+          onTapped: root.openTouchKeyboard()
+        }
         anchors.fill: parent
         anchors.topMargin: inputField.borderTop
         // Reserve the fingerprint icon's width on both sides so the centered
@@ -197,6 +228,7 @@ Item {
         enabled: root.inputEnabled && !root.authenticatingPassword
         readOnly: root.authenticatingPassword
         echoMode: TextInput.Password
+        inputMethodHints: Qt.ImhHiddenText | Qt.ImhSensitiveText | Qt.ImhNoPredictiveText | Qt.ImhNoAutoUppercase | Qt.ImhLatinOnly
         passwordCharacter: "\u25CF"
         passwordMaskDelay: 0
         color: Commons.Color.lock.text
@@ -275,14 +307,31 @@ Item {
       }
     }
 
+    // The layout a masked password is going in, for a seat that has more than
+    // one: their digits and letters differ, and a guess reads as a wrong password.
+    Text {
+      id: keyboardLayoutIndicator
+      objectName: "keyboardLayoutIndicator"
+      textFormat: Text.PlainText
+      anchors.top: inputField.bottom
+      anchors.topMargin: 18
+      anchors.horizontalCenter: inputField.horizontalCenter
+      visible: root.multipleKeyboardLayouts && root.keyboardLayout.length > 0 && !touchKeyboard.visible
+      text: "󰌌  " + root.keyboardLayout
+      color: Commons.Color.lock.placeholder
+      font.family: Style.font.family
+      font.pixelSize: Style.font.heading
+      horizontalAlignment: Text.AlignHCenter
+    }
+
     // The crossed-out icon has no meaning to a user who has never seen it — it
     // is not intuitive that it signals a broken reader — so the words carry the
     // explanation and the icon only reinforces it.
     Text {
       objectName: "fingerprintUnavailableNotice"
       textFormat: Text.PlainText
-      anchors.top: inputField.bottom
-      anchors.topMargin: 18
+      anchors.top: keyboardLayoutIndicator.visible ? keyboardLayoutIndicator.bottom : inputField.bottom
+      anchors.topMargin: keyboardLayoutIndicator.visible ? 8 : 18
       anchors.horizontalCenter: inputField.horizontalCenter
       visible: root.fingerprintConfigured && root.fingerprintUnavailable
       text: Commons.I18n.t("lock.fingerprintUnavailable")
@@ -291,6 +340,21 @@ Item {
       font.pixelSize: Style.font.heading
       font.italic: true
       horizontalAlignment: Text.AlignHCenter
+    }
+
+    Loader {
+      id: touchKeyboard
+      anchors.bottom: parent.bottom
+      anchors.horizontalCenter: parent.horizontalCenter
+      width: parent.width
+      active: root.showTouchKeyboard && passwordInput.enabled && passwordInput.activeFocus
+      visible: active
+      sourceComponent: LockKeyboard {
+        field: passwordInput
+        height: Math.min(implicitHeight, root.height * 0.55)
+        onActivity: root.wakeRequested()
+        onDismissed: root.showTouchKeyboard = false
+      }
     }
   }
 }
