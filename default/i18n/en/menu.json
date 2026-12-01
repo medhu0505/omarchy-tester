@@ -189,6 +189,12 @@
   "appearance.windows.gaps-off": {
     "label": "Window Gaps Off"
   },
+  "appearance.windows.dim-borders-on": {
+    "label": "Dim Borders On"
+  },
+  "appearance.windows.dim-borders-off": {
+    "label": "Dim Borders Off"
+  },
   "appearance.windows.corners": {
     "label": "Window Corners"
   },
@@ -200,6 +206,18 @@
   },
   "appearance.windows.corners.rounded": {
     "label": "Rounded Corners"
+  },
+  "appearance.windows.corners.squircle": {
+    "label": "Squircle Corners"
+  },
+  "appearance.windows.focus": {
+    "label": "Window Focus"
+  },
+  "appearance.windows.focus.theme": {
+    "label": "Theme Borders"
+  },
+  "appearance.windows.focus.dim": {
+    "label": "Dim Inactive"
   },
   "appearance.windows.transparency": {
     "label": "Window Opacity"

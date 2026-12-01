@@ -64,6 +64,14 @@ export PATH="$stub_bin:$PATH"
 
 gaps_flag="$test_home/.local/state/omarchy/toggles/hypr/window-no-gaps.lua"
 
+# Names that ship as Hyprland toggles go to the sourced directory, not an inert flat flag.
+rounded_flag="$test_home/.local/state/omarchy/toggles/hypr/corners-rounded.lua"
+HOME="$test_home" omarchy-toggle corners-rounded on >/dev/null
+[[ -f $rounded_flag && ! -e $test_home/.local/state/omarchy/toggles/corners-rounded ]] || fail "generic toggle routes a Hyprland toggle name to the sourced directory"
+HOME="$test_home" omarchy-toggle corners-rounded off >/dev/null
+[[ ! -f $rounded_flag ]] || fail "generic toggle turns a Hyprland toggle name off"
+pass "generic toggle routes Hyprland toggle names through omarchy-hyprland-toggle"
+
 HOME="$test_home" omarchy-toggle-fullscreen-desktop
 [[ -f $bar_flag && -f $gaps_flag ]] || fail "fullscreen toggle hides the bar and the gaps together"
 pass "fullscreen toggle hides the bar and the gaps together"
@@ -84,6 +92,24 @@ pass "fullscreen off leaves full screen"
 HOME="$test_home" omarchy-toggle-fullscreen-desktop on
 [[ -f $bar_flag && -f $gaps_flag ]] || fail "fullscreen on enters full screen"
 pass "fullscreen on enters full screen"
+
+# Hyprland must reload for the gaps before the bar's flag changes: a reload in
+# the middle of the resize the bar starts leaves windows drawn at a stale size.
+reload_log="$TMPDIR/reload-log"
+printf '#!/bin/bash\n[[ -f %q ]] && echo bar-off >>%q || echo bar-on >>%q\n' "$bar_flag" "$reload_log" "$reload_log" >"$stub_bin/hyprctl"
+HOME="$test_home" omarchy-toggle-fullscreen-desktop off
+HOME="$test_home" omarchy-toggle-fullscreen-desktop on
+[[ $(cat "$reload_log") == $'bar-off\nbar-on' ]] || fail "fullscreen reloads Hyprland before the bar moves"
+printf '#!/bin/bash\nexit 0\n' >"$stub_bin/hyprctl"
+pass "fullscreen reloads Hyprland before the bar moves"
+
+# A missing gaps flag still fails the toggle, though the bar moves after it.
+rm -f "$bar_flag" "$gaps_flag"
+if HOME="$test_home" OMARCHY_PATH="$TMPDIR/no-omarchy" omarchy-toggle-fullscreen-desktop on 2>/dev/null; then
+  fail "fullscreen on fails when the gaps flag is missing"
+fi
+[[ -f $bar_flag && ! -f $gaps_flag ]] || fail "fullscreen on still hides the bar when the gaps flag is missing"
+pass "fullscreen on fails when the gaps flag is missing"
 
 # The flag records animations being off, so on and off are the other way round.
 printf '#!/bin/bash\nexit 0\n' >"$stub_bin/omarchy-notification-send"
@@ -135,3 +161,30 @@ for virt in vm none; do
   fi
 done
 pass "a VM install starts without animations and with opaque windows"
+
+# A shipped Hyprland toggle name routes to the hypr/ flag directory the config
+# sources, not to an inert flat flag beside it.
+corners_flag="$test_home/.local/state/omarchy/toggles/hypr/corners-rounded.lua"
+flat_corners="$test_home/.local/state/omarchy/toggles/corners-rounded"
+
+HOME="$test_home" omarchy-toggle corners-rounded
+[[ -f $corners_flag && ! -f $flat_corners ]] || fail "a shipped toggle name lands in the hypr flag directory"
+HOME="$test_home" omarchy-toggle corners-rounded
+[[ ! -f $corners_flag ]] || fail "a shipped toggle name flips off again"
+HOME="$test_home" omarchy-toggle corners-rounded on
+[[ -f $corners_flag ]] || fail "a shipped toggle name accepts an explicit on"
+HOME="$test_home" omarchy-toggle-enabled corners-rounded || fail "toggle-enabled sees an enabled shipped toggle"
+HOME="$test_home" omarchy-toggle corners-rounded off
+[[ ! -f $corners_flag ]] || fail "a shipped toggle name accepts an explicit off"
+! HOME="$test_home" omarchy-toggle-enabled corners-rounded || fail "toggle-enabled sees a disabled shipped toggle"
+pass "a shipped toggle name routes to the hypr flag directory"
+
+# The shipped placeholder is not a Hyprland toggle; a plain flag named flags stays independent.
+placeholder="$test_home/.local/state/omarchy/toggles/hypr/flags.lua"
+cp "$ROOT/default/hypr/toggles/flags.lua" "$placeholder"
+! HOME="$test_home" omarchy-toggle-enabled flags || fail "the Hyprland placeholder does not enable the plain flags flag"
+HOME="$test_home" omarchy-toggle flags on
+[[ -f $test_home/.local/state/omarchy/toggles/flags && -f $placeholder ]] || fail "flags on creates a plain flag without changing the placeholder"
+HOME="$test_home" omarchy-toggle flags off
+[[ ! -f $test_home/.local/state/omarchy/toggles/flags && -f $placeholder ]] || fail "flags off preserves the Hyprland placeholder"
+pass "the Hyprland placeholder stays separate from plain flags"
