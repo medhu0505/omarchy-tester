@@ -86,6 +86,28 @@ unknown_rate_output=$(OMARCHY_TEST_NATIVE_PATH=CMB0 OMARCHY_POWER_SUPPLY_PATH="$
 grep -Fx $'rate\t7.3W' <<<"$unknown_rate_output" >/dev/null || fail "an unreadable current_now leaves UPower's rate in place" "$unknown_rate_output"
 pass "battery status keeps UPower's rate when the battery has no live reading"
 
+# The Surface Pro 11's battery reads 0 cycles; its support package writes the
+# Surface EC's count to a file, which stands in for a 0 but never a real count.
+surface_dir="$tmp_dir/surface-pro-11-battery"
+mkdir -p "$surface_dir"
+cycles_output() {
+  OMARCHY_SURFACE_BATTERY_DIR="$surface_dir" OMARCHY_TEST_NATIVE_PATH=CMB0 OMARCHY_POWER_SUPPLY_PATH="$tmp_dir/power" \
+    PATH="$tmp_dir/bin:$PATH" "$ROOT/bin/omarchy-battery-status" --shell
+}
+printf '0\n' >"$tmp_dir/power/CMB0/cycle_count"
+grep -Fx $'cycles\t0' <<<"$(cycles_output)" >/dev/null || fail "a battery's 0 cycles stand without the Surface EC's count"
+printf '148\n' >"$surface_dir/cycle-count"
+grep -Fx $'cycles\t148' <<<"$(cycles_output)" >/dev/null || fail "the Surface EC's cycle count replaces the battery's 0"
+rm "$tmp_dir/power/CMB0/cycle_count"
+grep -Fx $'cycles\t148' <<<"$(cycles_output)" >/dev/null || fail "the Surface EC's cycle count stands in for a missing one"
+printf '212\n' >"$tmp_dir/power/CMB0/cycle_count"
+grep -Fx $'cycles\t212' <<<"$(cycles_output)" >/dev/null || fail "a battery's own cycle count wins over the Surface EC's"
+printf '0\n' >"$tmp_dir/power/CMB0/cycle_count"
+printf 'unknown\n' >"$surface_dir/cycle-count"
+grep -Fx $'cycles\t0' <<<"$(cycles_output)" >/dev/null || fail "an unreadable Surface EC count is ignored"
+rm -r "$surface_dir" "$tmp_dir/power/CMB0/cycle_count"
+pass "battery status takes the Surface EC's cycle count when the battery reports none"
+
 # An 80% hold threshold doesn't trip while the battery is still below it.
 hold_dir=$(mktemp -d)
 trap 'rm -rf "$tmp_dir" "$hold_dir"' EXIT
@@ -138,6 +160,36 @@ sed -i 's/percentage:           80.0%/percentage:           40.0%/; s/energy-ful
 charging_output=$(OMARCHY_POWER_SUPPLY_PATH="$hold_dir/power" PATH="$hold_dir/bin:$PATH" "$ROOT/bin/omarchy-battery-status" --shell)
 grep -Fx $'time\t1h' <<<"$charging_output" >/dev/null || fail "time to full counts up to the charge limit" "$charging_output"
 pass "battery status times charging to the charge limit"
+
+# The charger: a Mains supply without a rating shows none, Apple Silicon's
+# input_power_limit and SMC sensor give the rating and the draw, a USB-PD
+# supply gives its negotiated rating, and a plain USB port is no charger.
+mkdir -p "$hold_dir/hwmon/hwmon0"
+charger_output=$(OMARCHY_POWER_SUPPLY_PATH="$hold_dir/power" OMARCHY_HWMON_PATH="$hold_dir/hwmon" PATH="$hold_dir/bin:$PATH" "$ROOT/bin/omarchy-battery-status" --shell)
+! grep -q '^charger' <<<"$charger_output" || fail "a charger without a rating reports none" "$charger_output"
+
+printf '65200000\n' >"$hold_dir/power/ac/input_power_limit"
+printf 'AC Input Power\n' >"$hold_dir/hwmon/hwmon0/power1_label"
+printf '64120000\n' >"$hold_dir/hwmon/hwmon0/power1_input"
+charger_output=$(OMARCHY_POWER_SUPPLY_PATH="$hold_dir/power" OMARCHY_HWMON_PATH="$hold_dir/hwmon" PATH="$hold_dir/bin:$PATH" "$ROOT/bin/omarchy-battery-status" --shell)
+grep -Fx $'charger\t65W' <<<"$charger_output" >/dev/null || fail "battery status reports the charger's input power limit" "$charger_output"
+grep -Fx $'charger_draw\t64.1W' <<<"$charger_output" >/dev/null || fail "battery status reports the power drawn from the charger" "$charger_output"
+
+rm "$hold_dir/power/ac/input_power_limit" "$hold_dir/hwmon/hwmon0/power1_label"
+mkdir -p "$hold_dir/power/ucsi-source-psy-USBC000:001"
+printf 'USB\n' >"$hold_dir/power/ucsi-source-psy-USBC000:001/type"
+printf '1\n' >"$hold_dir/power/ucsi-source-psy-USBC000:001/online"
+printf '20000000\n' >"$hold_dir/power/ucsi-source-psy-USBC000:001/voltage_max"
+printf '5000000\n' >"$hold_dir/power/ucsi-source-psy-USBC000:001/current_max"
+charger_output=$(OMARCHY_POWER_SUPPLY_PATH="$hold_dir/power" OMARCHY_HWMON_PATH="$hold_dir/hwmon" PATH="$hold_dir/bin:$PATH" "$ROOT/bin/omarchy-battery-status" --shell)
+grep -Fx $'charger\t100W' <<<"$charger_output" >/dev/null || fail "battery status reports a USB-PD charger's negotiated rating" "$charger_output"
+! grep -q '^charger_draw' <<<"$charger_output" || fail "battery status reports no draw without a sensor" "$charger_output"
+
+printf '5000000\n' >"$hold_dir/power/ucsi-source-psy-USBC000:001/voltage_max"
+printf '500000\n' >"$hold_dir/power/ucsi-source-psy-USBC000:001/current_max"
+charger_output=$(OMARCHY_POWER_SUPPLY_PATH="$hold_dir/power" OMARCHY_HWMON_PATH="$hold_dir/hwmon" PATH="$hold_dir/bin:$PATH" "$ROOT/bin/omarchy-battery-status" --shell)
+! grep -q '^charger' <<<"$charger_output" || fail "a plain USB port is no charger" "$charger_output"
+pass "battery status reports the charger's rating and draw where the hardware gives them"
 
 # UPower's own estimate stands in when the draw is too small to divide by...
 printf '100000\n' >"$hold_dir/power/BAT0/power_now"
@@ -366,3 +418,93 @@ env "${limit_env[@]}" "$ROOT/bin/omarchy-battery-limit" toggle
 env "${limit_env[@]}" "$ROOT/bin/omarchy-battery-limit" off
 [[ $(env "${limit_env[@]}" "$ROOT/bin/omarchy-battery-limit" status) == "off" ]] || fail "battery-limit disables charge limit"
 pass "omarchy-battery-limit handles status, on, off, once, and toggle"
+
+# Comma-decimal locales (de_DE, fr_FR, etc.) make upower print commas unless
+# invoked under LC_ALL=C; awk must still receive dot-decimal numbers.
+locale_dir="$tmp_dir/locale"
+mkdir -p "$locale_dir/bin" "$locale_dir/power/BAT0"
+cat >"$locale_dir/bin/upower" <<'STUB'
+#!/bin/bash
+
+if [[ $1 == "-e" ]]; then
+  echo "/org/freedesktop/UPower/devices/battery_BAT0"
+  exit 0
+fi
+
+if [[ $1 == "-i" ]]; then
+  locale=${LC_ALL:-${LC_NUMERIC:-}}
+  if [[ $locale == "C" || $locale == C.* || $locale == "POSIX" ]]; then
+    sep="."
+  else
+    sep=","
+  fi
+  cat <<INFO
+  native-path:          BAT0
+  power supply:         yes
+  state:                discharging
+  energy:               27${sep}8 Wh
+  energy-full:          55${sep}9 Wh
+  energy-full-design:   56${sep}1 Wh
+  energy-rate:          ${OMARCHY_TEST_RATE_INT:-13}${sep}9 W
+  time to empty:        2${sep}0 hours
+  percentage:           50%
+INFO
+  exit 0
+fi
+
+exit 1
+STUB
+chmod +x "$locale_dir/bin/upower"
+
+locale_out=$(env -u LC_ALL -u LC_NUMERIC OMARCHY_POWER_SUPPLY_PATH="$locale_dir/power" PATH="$locale_dir/bin:$PATH" "$ROOT/bin/omarchy-battery-status" --shell)
+grep -Fx $'rate\t13.9W' <<<"$locale_out" >/dev/null || fail "comma-decimal locale does not truncate power rate" "$locale_out"
+grep -Fx $'health\t100%' <<<"$locale_out" >/dev/null || fail "comma-decimal locale does not truncate battery health" "$locale_out"
+grep -Fx $'time\t2h' <<<"$locale_out" >/dev/null || fail "comma-decimal locale does not skew time remaining" "$locale_out"
+
+subwatt_out=$(env -u LC_ALL -u LC_NUMERIC OMARCHY_TEST_RATE_INT=0 OMARCHY_POWER_SUPPLY_PATH="$locale_dir/power" PATH="$locale_dir/bin:$PATH" "$ROOT/bin/omarchy-battery-status" --shell)
+grep -Fx $'rate\t0.9W' <<<"$subwatt_out" >/dev/null || fail "comma-decimal locale does not truncate sub-1W rate to 0W" "$subwatt_out"
+subwatt_line=$(env -u LC_ALL -u LC_NUMERIC OMARCHY_TEST_RATE_INT=0 OMARCHY_POWER_SUPPLY_PATH="$locale_dir/power" PATH="$locale_dir/bin:$PATH" "$ROOT/bin/omarchy-battery-status")
+[[ $subwatt_line == *$' '"0.9W"* ]] || fail "sub-1W rate is not treated as charge_idle under comma-decimal locale" "$subwatt_line"
+pass "battery status pins UPower locale so comma-decimal readings are not truncated"
+
+# UPower emits seconds, minutes, hours, or days for time-to-full/empty;
+# sub-minute durations must not be interpreted as hours.
+units_dir="$tmp_dir/units"
+mkdir -p "$units_dir/bin" "$units_dir/power/BAT0"
+cat >"$units_dir/bin/upower" <<'STUB'
+#!/bin/bash
+
+if [[ $1 == "-e" ]]; then
+  echo "/org/freedesktop/UPower/devices/battery_BAT0"
+  exit 0
+fi
+
+if [[ $1 == "-i" ]]; then
+  cat <<INFO
+  native-path:          BAT0
+  power supply:         yes
+  state:                charging
+  energy-full:          55.0 Wh
+  energy-rate:          0.1 W
+  time to full:         ${OMARCHY_TEST_TIME}
+  percentage:           99%
+INFO
+  exit 0
+fi
+
+exit 1
+STUB
+chmod +x "$units_dir/bin/upower"
+
+seconds_out=$(OMARCHY_TEST_TIME="45 seconds" OMARCHY_POWER_SUPPLY_PATH="$units_dir/power" PATH="$units_dir/bin:$PATH" "$ROOT/bin/omarchy-battery-status" --shell)
+grep -Fx $'time\t1m' <<<"$seconds_out" >/dev/null || fail "UPower seconds duration converts to minutes instead of hours" "$seconds_out"
+
+minutes_out=$(OMARCHY_TEST_TIME="15.5 minutes" OMARCHY_POWER_SUPPLY_PATH="$units_dir/power" PATH="$units_dir/bin:$PATH" "$ROOT/bin/omarchy-battery-status" --shell)
+grep -Fx $'time\t16m' <<<"$minutes_out" >/dev/null || fail "UPower minutes duration converts accurately" "$minutes_out"
+
+hours_out=$(OMARCHY_TEST_TIME="2.5 hours" OMARCHY_POWER_SUPPLY_PATH="$units_dir/power" PATH="$units_dir/bin:$PATH" "$ROOT/bin/omarchy-battery-status" --shell)
+grep -Fx $'time\t2h 30m' <<<"$hours_out" >/dev/null || fail "UPower hours duration converts accurately" "$hours_out"
+
+days_out=$(OMARCHY_TEST_TIME="1.5 days" OMARCHY_POWER_SUPPLY_PATH="$units_dir/power" PATH="$units_dir/bin:$PATH" "$ROOT/bin/omarchy-battery-status" --shell)
+grep -Fx $'time\t36h' <<<"$days_out" >/dev/null || fail "UPower days duration converts to hours" "$days_out"
+pass "battery status parses UPower seconds, minutes, hours, and days"

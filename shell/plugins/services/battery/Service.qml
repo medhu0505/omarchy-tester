@@ -11,8 +11,15 @@ Item {
   property var shell: null
   property string omarchyPath: Quickshell.env("OMARCHY_PATH")
 
-  readonly property int batteryThreshold: 10
+  // 20 is UPower's own PercentageLow, so a pack that cuts out above 10% still gets a warning.
+  readonly property var batteryThresholds: [20, 10]
+  readonly property int lowBatteryWarningRecoveryThreshold: 20
   property string pendingPowerSource: ""
+  // A warning that came due while the last one's hooks were still running.
+  property int pendingWarningLevel: -1
+  property bool warningDismissRearmRequested: false
+  // Not persisted: a shell restart while the battery is still low warns again.
+  property int lowBatteryWarnedAt: 0
   // Follows power-profiles-daemon's change signals, so nothing polls it.
   // Quickshell never attaches that listener if the daemon failed when the
   // shell started, so a one-off read on startup, on a power source change and
@@ -23,6 +30,9 @@ Item {
   property int powerProfileReadSignals: 0
   property int chargeLimitSignals: 0
   property bool lastOnBattery: UPower.onBattery
+  property bool chargerAnnounceOnBattery: UPower.onBattery
+  property double chargerOnBatterySinceMs: -1
+  property bool chargerAnnouncePending: false
 
   readonly property string stateDir: {
     var stateHome = Quickshell.env("XDG_STATE_HOME")
@@ -36,7 +46,7 @@ Item {
   PersistentProperties {
     id: persisted
     reloadableId: "omarchy-battery"
-    property bool notifiedLowBattery: false
+    property bool lowBatteryWarningVisible: false
   }
 
   WatchedFile {
@@ -88,18 +98,28 @@ Item {
   }
 
   function checkBattery() {
-    var state = BatteryModel.shouldWarnLowBattery(UPower.displayDevice, UPowerDeviceState.Discharging, batteryThreshold, persisted.notifiedLowBattery)
-    persisted.notifiedLowBattery = state.notifiedLowBattery
+    var state = BatteryModel.shouldWarnLowBattery(UPower.displayDevice, UPowerDeviceState.Discharging, batteryThresholds, lowBatteryWarnedAt)
+    lowBatteryWarnedAt = state.warnedAt
     if (state.notify) sendLowBatteryWarning(state.level)
+    var shouldDismissWarning = BatteryModel.shouldDismissLowBatteryWarning(UPower.displayDevice, UPowerDeviceState.Discharging, persisted.lowBatteryWarningVisible, lowBatteryWarningRecoveryThreshold)
+    if (shouldDismissWarning && !warningDismissProcess.running) {
+      warningDismissRearmRequested = warningDismissRearmRequested || BatteryModel.shouldRearmLowBatteryWarning(UPower.displayDevice, UPowerDeviceState.Discharging)
+      warningDismissProcess.running = true
+    }
   }
 
   function sendLowBatteryWarning(level) {
-    if (warningProcess.running) return
+    if (warningProcess.running) {
+      pendingWarningLevel = level
+      return true
+    }
     warningProcess.command = [
       "omarchy-battery-low",
       String(level)
     ]
+    persisted.lowBatteryWarningVisible = true
     warningProcess.running = true
+    return true
   }
 
   function applyPowerProfile() {
@@ -125,9 +145,13 @@ Item {
     powerProfileReadProcess.running = true
   }
 
-  function refreshChargeLimit() {
+  function refreshChargeLimitState() {
     topUpOnceFile.reread()
     chargeLimitSignals++
+  }
+
+  function refreshChargeLimit() {
+    refreshChargeLimitState()
     checkTopUpOnceRearm()
   }
 
@@ -151,11 +175,69 @@ Item {
     }
   }
 
-  Process { id: warningProcess }
+  function applyChargerAnnounce(nowMs) {
+    var present = !!(UPower.displayDevice && UPower.displayDevice.isPresent)
+    var next = BatteryModel.stepChargerAnnounce({
+      onBattery: root.chargerAnnounceOnBattery,
+      sinceMs: root.chargerOnBatterySinceMs,
+      pending: root.chargerAnnouncePending
+    }, UPower.onBattery, present, nowMs)
+    root.chargerAnnounceOnBattery = next.onBattery
+    root.chargerOnBatterySinceMs = next.sinceMs
+    root.chargerAnnouncePending = next.pending
+    if (next.announce) chargerAnnounceDebounce.restart()
+    else if (UPower.onBattery) chargerAnnounceDebounce.stop()
+    if (next.pending && UPower.onBattery) chargerAnnounceExpire.restart()
+    else chargerAnnounceExpire.stop()
+  }
+
+  function sendChargerConnected() {
+    root.chargerAnnouncePending = false
+    if (chargerAnnounceProcess.running) return
+    chargerAnnounceProcess.command = ["omarchy-battery-plugged"]
+    chargerAnnounceProcess.running = true
+  }
+
+  Process {
+    id: warningProcess
+    onExited: {
+      if (root.pendingWarningLevel < 0) return
+      var level = root.pendingWarningLevel
+      root.pendingWarningLevel = -1
+      root.sendLowBatteryWarning(level)
+    }
+  }
+
+  Process { id: chargerAnnounceProcess }
+
+  // Confirm the plug survived a moment, so a double signal does not toast twice.
+  // A blip back to battery during this wait must not drop the confirmation:
+  // applyChargerAnnounce keeps it pending and restarts this timer if AC returns.
+  Timer {
+    id: chargerAnnounceDebounce
+    interval: 500
+    onTriggered: {
+      if (UPower.onBattery) return
+      if (!UPower.displayDevice || !UPower.displayDevice.isPresent) return
+      root.sendChargerConnected()
+    }
+  }
+
+  // A pending confirmation dies only if the machine stays on battery this long.
+  Timer {
+    id: chargerAnnounceExpire
+    interval: BatteryModel.chargerAnnounceMinMs
+    onTriggered: {
+      if (!UPower.onBattery) return
+      root.applyChargerAnnounce(Date.now())
+    }
+  }
 
   Process {
     id: chargeLimitProcess
-    onExited: root.refreshChargeLimit()
+    // A failed write leaves the marker in place. Refresh the readout, but
+    // wait for another battery event or explicit refresh before trying again.
+    onExited: root.refreshChargeLimitState()
   }
 
   // Wait briefly on unplug before re-arming a one-time top-up so USB-C PD
@@ -165,6 +247,21 @@ Item {
     interval: 2000
     onTriggered: {
       if (root.topUpOnce && UPower.onBattery) root.rearmChargeLimit()
+    }
+  }
+
+  Process {
+    id: warningDismissProcess
+    command: ["omarchy-battery-low-dismiss"]
+    onExited: function(exitCode, exitStatus) {
+      if (exitCode === 0) {
+        persisted.lowBatteryWarningVisible = false
+        if (root.warningDismissRearmRequested) {
+          root.lowBatteryWarnedAt = 0
+          root.warningDismissRearmRequested = false
+          Qt.callLater(root.checkBattery)
+        }
+      }
     }
   }
 
@@ -237,6 +334,7 @@ Item {
           root.checkTopUpOnceRearm()
         }
       }
+      root.applyChargerAnnounce(Date.now())
     }
   }
 
@@ -250,6 +348,7 @@ Item {
   }
 
   Component.onCompleted: {
+    if (UPower.onBattery) root.chargerOnBatterySinceMs = Date.now()
     root.refreshPowerProfile()
     root.checkTopUpOnceRearm()
   }
