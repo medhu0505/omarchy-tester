@@ -5,20 +5,71 @@ set -euo pipefail
 source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/base-test.sh"
 
 run_node_test <<'JS'
+const fs = require('fs')
 const bluetooth = requireFromRoot('shell/plugins/panels/bluetooth/Model.js')
+const panelSource = fs.readFileSync(root + '/shell/plugins/panels/bluetooth/Panel.qml', 'utf8')
+
+assert(/IpcHandler[\s\S]*?function toggleBluetooth\(\) \{ root\.toggleBluetooth\(\) \}/.test(panelSource), 'bluetooth exposes the radio toggle over IPC')
+assert(/manageIpc: false/.test(panelSource), 'bluetooth owns its IPC handler so it can extend the target methods')
+
+// Writing adapter.enabled sets BlueZ Powered, which does not survive a reboot.
+assert(/function toggleBluetooth\(\)[\s\S]*?execDetached\(\["omarchy-bluetooth", adapter\.enabled \? "off" : "on"\]\)/.test(panelSource), 'bluetooth toggles the radio through omarchy-bluetooth')
+assert(/if \(radioBlocked\) Quickshell\.execDetached\(\["omarchy-bluetooth", "on"\]\)/.test(panelSource), 'bluetooth turns a vanished blocked radio back on')
+assert(!/adapter\.enabled = /.test(panelSource), 'bluetooth never writes the adapter power state directly')
+
+assert(/if \(finishedConnecting\) \{[\s\S]*?scheduleAudioOutputSwitch\(found\)[\s\S]*?root\.close\(\)/.test(panelSource), 'bluetooth closes the panel after a requested connection succeeds')
+
+// Discovery is a BlueZ session that nothing ends at panel close: it persists
+// until StopDiscovery or until quickshell's D-Bus connection drops with the
+// shell, and a leaked session keeps the radio in inquiry, starving A2DP audio
+// on the same controller. The panel tracks the stop it owes and settles it
+// once closed.
+const retryTimer = panelSource.match(/id: discoveryRetry[\s\S]*?onTriggered: \{[\s\S]*?\n {4}\}/)
+assert(retryTimer, 'bluetooth has the discovery retry timer')
+assert(/owesDiscoveryStop = true/.test(retryTimer[0]), 'bluetooth takes on the stop it owes when it starts discovery')
+assert(/attempts < 5/.test(retryTimer[0]) || /attempts < 5/.test(panelSource), 'bluetooth bounds discovery retry attempts')
+assert(/discoveryRetry\.attempts = 0/.test(panelSource), 'bluetooth resets discovery retry budget on open or success')
+assert(/function onEnabledChanged\(\) \{\s*if \(root\.adapter\.enabled\) discoveryRetry\.attempts = 0/.test(panelSource), 'bluetooth resets discovery retry budget when the radio comes back on')
+assert(/onAdapterChanged: discoveryRetry\.attempts = 0/.test(panelSource), 'bluetooth resets discovery retry budget for a different adapter')
+
+// Quickshell only forwards a discovering write that differs from BlueZ's last
+// confirmed state, so a stop written in the same instant as an in-flight
+// StartDiscovery would be swallowed. Binding the stop timer to the confirmed
+// state means a confirmation landing at any point after close re-arms it.
+const stopTimer = panelSource.match(/id: discoveryStop[\s\S]*?onTriggered: \{[\s\S]*?\n {4}\}/)
+assert(stopTimer, 'bluetooth has the discovery stop timer')
+assert(/running: !root\.opened && root\.owesDiscoveryStop[\s\S]*discovering === true/.test(stopTimer[0]), 'bluetooth arms the stop off the confirmed discovery state while closed')
+assert(/discovering = false/.test(stopTimer[0]), 'bluetooth stops discovery after the panel closes')
+
+// One widget instance exists per monitor and they share the default adapter,
+// so a closing instance hands the scan to a panel still open on another
+// monitor instead of stopping it — that is the popout handoff between
+// monitors.
+assert(/function openSibling\(\)/.test(panelSource), 'bluetooth can see panel instances on other monitors')
+assert(/sibling\.owesDiscoveryStop = true/.test(stopTimer[0]), 'bluetooth moves the stop it owes to an open panel on another monitor instead of stopping its scan')
+
+// The debt clears when BlueZ confirms discovery down, and a destroyed
+// instance hands it to a surviving sibling instead of taking it to the grave.
+assert(/onDiscoveringChanged[\s\S]{0,120}owesDiscoveryStop = false/.test(panelSource), 'bluetooth settles the stop it owes once discovery is confirmed down')
+assert(/Component\.onDestruction: \{[\s\S]{0,400}owesDiscoveryStop = true[\s\S]{0,200}discovering = false/.test(panelSource), 'bluetooth passes the stop it owes to a sibling when an instance is destroyed')
 
 assert(bluetooth.isUuidLike('0000110b-0000-1000-8000-00805f9b34fb'), 'bluetooth detects UUID-like names')
 assert(bluetooth.isAddressLike('AA:BB:CC:DD:EE:FF'), 'bluetooth detects address-like names')
 assertEqual(bluetooth.normalizedAddress('AA:BB_CC-dd-ee-ff'), 'aabbccddeeff', 'bluetooth normalizes BlueZ and PipeWire address formats')
 assert(!bluetooth.hasHumanName({ name: 'AA:BB:CC:DD:EE:FF' }), 'bluetooth rejects address-only device labels')
 assert(bluetooth.hasHumanName({ deviceName: 'MX Master 3S' }), 'bluetooth accepts human device labels')
+assert(bluetooth.rfkillSoftBlocked('blocked\n'), 'bluetooth reads a soft-blocked radio as off')
+assert(bluetooth.rfkillSoftBlocked('unblocked\nblocked\n'), 'bluetooth reads any blocked switch as off')
+assert(!bluetooth.rfkillSoftBlocked('unblocked\nunblocked\n'), 'bluetooth does not mistake "unblocked" for blocked')
+assert(!bluetooth.rfkillSoftBlocked(''), 'bluetooth treats no switches as missing, not off')
 
 const devices = [
   { name: 'Speaker', connected: false, paired: true, address: '2' },
   { name: 'Headphones', connected: true, address: '1' },
-  { name: 'Keyboard', connected: false, address: '3' },
+  { name: 'Keyboard', connected: false, address: '3', icon: 'input-keyboard' },
   { name: 'AA:BB:CC:DD:EE:FF', connected: true, address: '4' },
-  { name: 'Mouse', connected: false, trusted: true, address: '5' }
+  { name: 'Mouse', connected: false, trusted: true, address: '5' },
+  { name: 'Streetlight', connected: false, address: '9' }
 ]
 
 const arrayLikeDevices = {
@@ -35,14 +86,20 @@ assertDeepEqual(
 const lists = bluetooth.deviceLists(devices)
 assertDeepEqual(lists.connected.map(bluetooth.deviceLabel), ['Headphones'], 'bluetooth groups connected devices')
 assertDeepEqual(lists.known.map(bluetooth.deviceLabel), ['Mouse', 'Speaker'], 'bluetooth groups known devices by label')
-assertDeepEqual(lists.discovered.map(bluetooth.deviceLabel), ['Keyboard'], 'bluetooth groups discovered devices')
-assertDeepEqual(bluetooth.visibleSections(lists, true), ['connected', 'known', 'discovered'], 'bluetooth shows discovered section while scanning')
-assertDeepEqual(bluetooth.visibleSections(lists, false), ['connected', 'known'], 'bluetooth hides discovered section when not scanning')
+assertDeepEqual(lists.discovered.map(bluetooth.deviceLabel), ['Keyboard'], 'bluetooth groups class-bearing discovered devices')
+assertDeepEqual(lists.other.map(bluetooth.deviceLabel), ['Streetlight'], 'bluetooth groups classless discovered devices apart')
+assertDeepEqual(bluetooth.visibleSections(lists, true, false), ['connected', 'known', 'discovered', 'otherHeader'], 'bluetooth offers the classless group while scanning')
+assertDeepEqual(bluetooth.visibleSections(lists, true, true), ['connected', 'known', 'discovered', 'otherHeader', 'other'], 'bluetooth reveals the classless group on request')
+assertDeepEqual(bluetooth.visibleSections(lists, false), ['connected', 'known'], 'bluetooth hides discovered sections when not scanning')
+assert(
+  bluetooth.deviceHasClass({ icon: 'input-keyboard' }) && !bluetooth.deviceHasClass({ icon: '' }) && !bluetooth.deviceHasClass({ icon: 'unknown' }),
+  'bluetooth treats only a real BlueZ class as identifying a device'
+)
 
 const arrayLikeLists = bluetooth.deviceLists({
   0: { name: 'Earbuds', connected: true, address: '6' },
   1: { name: 'Trackpad', paired: true, address: '7' },
-  2: { name: 'Gamepad', address: '8' },
+  2: { name: 'Gamepad', address: '8', icon: 'input-gaming' },
   length: 3
 })
 assertDeepEqual(arrayLikeLists.connected.map(bluetooth.deviceLabel), ['Earbuds'], 'bluetooth groups connected devices from array-like values')
@@ -332,6 +389,8 @@ if cmd[:1] == ["devices"]:
         print("Device AA:BB:CC:DD:EE:03 JBL Go 3")
     if not filt:
         print("Device AA:BB:CC:DD:EE:04 AA-BB-CC-DD-EE-04")
+        print("Device AA:BB:CC:DD:EE:05 JBL Go 3")
+        print("Device AA:BB:CC:DD:EE:06 Lone Tracker")
     raise SystemExit(0)
 
 if cmd[:1] == ["info"] and len(cmd) >= 2:
@@ -375,6 +434,26 @@ if cmd[:1] == ["info"] and len(cmd) >= 2:
         print("\tPaired: no")
         print("\tTrusted: no")
         print("\tConnected: no")
+        raise SystemExit(0)
+    if mac == "AA:BB:CC:DD:EE:05":
+        print("Device AA:BB:CC:DD:EE:05 (random)")
+        print("\tName: JBL Go 3")
+        print("\tAlias: JBL Go 3")
+        print("\tPaired: no")
+        print("\tBonded: no")
+        print("\tTrusted: no")
+        print("\tConnected: no")
+        print("\tUUID: Google (0000fe2c-0000-1000-8000-00805f9b34fb)")
+        raise SystemExit(0)
+    if mac == "AA:BB:CC:DD:EE:06":
+        print("Device AA:BB:CC:DD:EE:06 (random)")
+        print("\tName: Lone Tracker")
+        print("\tAlias: Lone Tracker")
+        print("\tPaired: no")
+        print("\tBonded: no")
+        print("\tTrusted: no")
+        print("\tConnected: no")
+        print("\tUUID: Google (0000fe2c-0000-1000-8000-00805f9b34fb)")
         raise SystemExit(0)
     print(f"Device {mac} not available")
     raise SystemExit(1)
@@ -445,7 +524,66 @@ printf 'rfkill %s\n' "$*" >>"$TEST_STATE_DIR/bt.log"
 exit 0
 SH
 
-chmod +x "$cli_tmp/bin/bluetoothctl" "$cli_tmp/bin/rfkill"
+# BlueZ over D-Bus, for adapters other than bluetoothctl's default. The second
+# adapter and its speaker exist only with TEST_SECOND_ADAPTER=1.
+cat >"$cli_tmp/bin/busctl" <<'PY'
+#!/usr/bin/python3
+import json
+import os
+import sys
+
+state = os.environ["TEST_STATE_DIR"]
+args = [a for a in sys.argv[1:] if not a.startswith("--")]
+speaker = "/org/bluez/hci1/dev_AA_BB_CC_DD_EE_05"
+
+with open(os.path.join(state, "bt.log"), "a", encoding="utf-8") as log:
+    log.write("busctl " + " ".join(args) + "\n")
+
+def read_s(name, default=""):
+    try:
+        return open(os.path.join(state, name), encoding="utf-8").read().strip()
+    except OSError:
+        return default
+
+def write_s(name, value):
+    with open(os.path.join(state, name), "w", encoding="utf-8") as fh:
+        fh.write(value + "\n")
+
+def v(kind, data):
+    return {"type": kind, "data": data}
+
+if args[-1:] == ["GetManagedObjects"]:
+    objects = {"/org/bluez/hci0": {"org.bluez.Adapter1": {"Address": v("s", "50:2E:66:58:2A:60"), "Powered": v("b", True)}}}
+    if os.environ.get("TEST_SECOND_ADAPTER") == "1":
+        objects["/org/bluez/hci1"] = {"org.bluez.Adapter1": {"Address": v("s", "11:22:33:44:55:66"), "Powered": v("b", read_s("hci1_powered", "yes") == "yes")}}
+        if read_s("remote_present", "yes") == "yes":
+            objects[speaker] = {
+                "org.bluez.Device1": {
+                    "Address": v("s", "AA:BB:CC:DD:EE:05"),
+                    "Name": v("s", "Marley Get Together"),
+                    "Alias": v("s", "Marley Get Together"),
+                    "Paired": v("b", True),
+                    "Trusted": v("b", True),
+                    "Connected": v("b", read_s("remote_connected", "no") == "yes"),
+                    "UUIDs": v("as", ["0000110b-0000-1000-8000-00805f9b34fb"]),
+                    "Adapter": v("o", "/org/bluez/hci1"),
+                },
+                "org.bluez.Battery1": {"Percentage": v("y", 70)},
+            }
+        if os.environ.get("TEST_DUPLICATE") == "1":
+            airpods = {"Address": v("s", "AA:BB:CC:DD:EE:01"), "Name": v("s", "AirPods Pro"), "Paired": v("b", True)}
+            objects["/org/bluez/hci0/dev_AA_BB_CC_DD_EE_01"] = {"org.bluez.Device1": airpods}
+            objects["/org/bluez/hci1/dev_AA_BB_CC_DD_EE_01"] = {"org.bluez.Device1": {**airpods, "Connected": v("b", True)}}
+    print(json.dumps({"type": "a{oa{sa{sv}}}", "data": [objects]}))
+elif args[:3] == ["call", "org.bluez", speaker] and args[-1] in ("Connect", "Disconnect"):
+    write_s("remote_connected", "yes" if args[-1] == "Connect" else "no")
+elif args[:2] == ["set-property", "org.bluez"] and args[2:5] == ["/org/bluez/hci1", "org.bluez.Adapter1", "Powered"]:
+    write_s("hci1_powered", "yes")
+elif args[:2] == ["call", "org.bluez"] and args[-2:] == ["o", speaker]:
+    write_s("remote_present", "no")
+PY
+
+chmod +x "$cli_tmp/bin/bluetoothctl" "$cli_tmp/bin/rfkill" "$cli_tmp/bin/busctl"
 
 bt_cli() {
   PATH="$cli_tmp/bin:$ROOT/bin:$PATH" TEST_STATE_DIR="$BT_STATE_DIR" \
@@ -468,13 +606,15 @@ out=$(bt_cli list --json)
 python3 - "$out" <<'PY'
 import json, sys
 devs = json.loads(sys.argv[1])
-assert [d["label"] for d in devs] == ["AirPods Pro", "MX Master 3S", "JBL Go 3"], devs
+assert [d["label"] for d in devs] == ["AirPods Pro", "MX Master 3S", "JBL Go 3", "Lone Tracker"], devs
+assert "AA:BB:CC:DD:EE:05" not in {d["address"] for d in devs}, devs
 PY
 out=$(bt_cli list --all --json)
 python3 - "$out" <<'PY'
 import json, sys
 devs = json.loads(sys.argv[1])
-assert len(devs) == 4 and any(d["address"] == "AA:BB:CC:DD:EE:04" for d in devs), devs
+addrs = {d["address"] for d in devs}
+assert len(devs) == 6 and "AA:BB:CC:DD:EE:04" in addrs and "AA:BB:CC:DD:EE:05" in addrs, devs
 PY
 out=$(bt_cli list --connected --json)
 python3 - "$out" <<'PY'
@@ -571,7 +711,163 @@ grep -qx "rfkill unblock bluetooth" "$BT_STATE_DIR/bt.log" || fail "bluetooth sc
 grep -q "bluetoothctl --timeout 1 scan on" "$BT_STATE_DIR/bt.log" || fail "bluetooth scan passes --timeout to bluetoothctl"
 pass "bluetooth CLI off/on/toggle uses rfkill persistence and scan auto-powers adapter on"
 
+export TEST_SECOND_ADAPTER=1
+out=$(bt_cli list --paired --json)
+python3 - "$out" <<'PY'
+import json, sys
+devs = {d["label"]: d for d in json.loads(sys.argv[1])}
+assert devs["Marley Get Together"]["battery"] == 70 and devs["Marley Get Together"]["profiles"] == ["Audio Sink"], devs
+PY
+: >"$BT_STATE_DIR/bt.log"
+bt_cli connect "Marley Get Together" >/dev/null || fail "connect a device on a second adapter by name"
+grep -q "busctl call org.bluez /org/bluez/hci1/dev_AA_BB_CC_DD_EE_05 org.bluez.Device1 Connect" "$BT_STATE_DIR/bt.log" ||
+  fail "connect drives the second adapter's device over D-Bus" "$(cat "$BT_STATE_DIR/bt.log")"
+! grep -q "bluetoothctl.* connect" "$BT_STATE_DIR/bt.log" || fail "connect must not ask the default controller"
+bt_cli disconnect -- /org/bluez/hci1/dev_AA_BB_CC_DD_EE_05 >/dev/null || fail "disconnect a device by its object path"
+[[ $(cat "$BT_STATE_DIR/remote_connected") == "no" ]] || fail "disconnect by path reaches the second adapter"
+printf 'no\n' >"$BT_STATE_DIR/hci1_powered"
+bt_cli forget AA:BB:CC:DD:EE:05 >/dev/null || fail "forget a device on a second adapter by MAC"
+grep -q "busctl set-property org.bluez /org/bluez/hci1 org.bluez.Adapter1 Powered b true" "$BT_STATE_DIR/bt.log" ||
+  fail "forget powers the device's own adapter"
+grep -q "busctl call org.bluez /org/bluez/hci1 org.bluez.Adapter1 RemoveDevice o /org/bluez/hci1/dev_AA_BB_CC_DD_EE_05" "$BT_STATE_DIR/bt.log" ||
+  fail "forget removes the device from its own adapter"
+: >"$BT_STATE_DIR/bt.log"
+TEST_DUPLICATE=1 bt_cli disconnect -- /org/bluez/hci0/dev_AA_BB_CC_DD_EE_01 >/dev/null || fail "disconnect by a default-adapter path"
+grep -q "bluetoothctl --timeout 10 disconnect AA:BB:CC:DD:EE:01" "$BT_STATE_DIR/bt.log" &&
+  ! grep -q "busctl call org.bluez /org/bluez/hci1/dev_AA_BB_CC_DD_EE_01" "$BT_STATE_DIR/bt.log" ||
+  fail "a default-adapter path acts there even when another adapter has the same device connected" "$(cat "$BT_STATE_DIR/bt.log")"
+unset TEST_SECOND_ADAPTER
+pass "bluetooth CLI lists and drives devices on an adapter other than the default"
+
 status=0
 bt_cli scan --timeout 0 >/dev/null 2>&1 || status=$?
 (( status == 2 )) || fail "invalid --timeout should exit 2" "got $status"
 pass "bluetooth CLI scan rejects out-of-range --timeout with exit 2"
+
+# Direct IPC (`omarchy-shell omarchy.bluetooth open|show|toggle|close|hide`)
+# lands on whichever per-monitor copy claimed the target first; lifecycle
+# methods must route through the shell's monitor-aware router so open/show
+# target the focused monitor and close/hide/toggle reach an open copy on any
+# monitor instead of leaving discovery running on an unseen output.
+run_node_test <<'JS'
+const fs = require('fs')
+const bar = requireFromRoot('shell/plugins/bar/BarModel.js')
+const panelSource = fs.readFileSync(path.join(root, 'shell/plugins/panels/bluetooth/Panel.qml'), 'utf8')
+const ipcStart = panelSource.indexOf('ShellIpc {')
+assert(ipcStart >= 0, 'bluetooth panel defines a ShellIpc block')
+
+let depth = 0
+let ipcEnd = -1
+for (let i = panelSource.indexOf('{', ipcStart); i < panelSource.length; i++) {
+  if (panelSource[i] === '{') depth++
+  else if (panelSource[i] === '}' && --depth === 0) {
+    ipcEnd = i
+    break
+  }
+}
+assert(ipcEnd > ipcStart, 'bluetooth panel ShellIpc block is balanced')
+
+const ipcFunctions = panelSource
+  .slice(panelSource.indexOf('{', ipcStart) + 1, ipcEnd)
+  .replace(/^\s*target:\s*[^\n]*$/m, '')
+const bindIpc = (panelRoot) =>
+  new Function('root', `${ipcFunctions}\nreturn { open, close, show, hide, toggle, toggleBluetooth }`)(panelRoot)
+
+let focusedScreen = 'DP-3'
+const makePanel = (screenName) => {
+  const panel = {
+    screenName,
+    moduleName: 'omarchy.bluetooth',
+    opened: false,
+    bar: null,
+    open() { this.opened = true },
+    close() { this.opened = false },
+    toggle() { this.opened ? this.close() : this.open() },
+    toggleBluetooth() {}
+  }
+  return panel
+}
+
+const headless = makePanel('HEADLESS-1')
+const dp3 = makePanel('DP-3')
+const slots = [headless, dp3].map((panel) => ({
+  slot: { moduleName: panel.moduleName, visible: true, width: 24, height: 26, activeItem: panel },
+  screenName: panel.screenName
+}))
+
+const pickPanel = (id) => {
+  if (id !== 'omarchy.bluetooth') return null
+  const candidates = slots.map((entry) => ({
+    slot: entry.slot,
+    screenName: entry.screenName,
+    opened: entry.slot.activeItem.opened === true
+  }))
+  const chosen = bar.pickPanelSlot(candidates, focusedScreen)
+  return chosen ? chosen.activeItem : null
+}
+
+const fakeBar = {
+  shell: {
+    summon(id) {
+      const item = pickPanel(id)
+      if (!item) return false
+      item.open()
+      return true
+    },
+    hide(id) {
+      const item = pickPanel(id)
+      if (!item) return false
+      item.close()
+      return true
+    },
+    toggle(id, payload) {
+      const item = pickPanel(id)
+      if (!item) return false
+      return item.opened ? this.hide(id) : this.summon(id, payload)
+    }
+  }
+}
+headless.bar = fakeBar
+dp3.bar = fakeBar
+
+// First monitor's copy owns the ShellIpc target, as in multi-monitor bars.
+const ipc = bindIpc(headless)
+
+ipc.open()
+assertEqual(dp3.opened, true, 'bluetooth IPC open targets the focused monitor')
+assertEqual(headless.opened, false, 'bluetooth IPC open does not open the unfocused first monitor')
+
+// Moving focus elsewhere must still let close/hide/toggle dismiss the open copy.
+focusedScreen = 'HEADLESS-1'
+ipc.close()
+assertEqual(dp3.opened, false, 'bluetooth IPC close dismisses the open panel even after focus moves')
+assertEqual(headless.opened, false, 'bluetooth IPC close leaves the unfocused copy closed')
+
+focusedScreen = 'DP-3'
+ipc.show()
+assertEqual(dp3.opened, true, 'bluetooth IPC show targets the focused monitor')
+assertEqual(headless.opened, false, 'bluetooth IPC show leaves the unfocused first monitor closed')
+
+focusedScreen = 'HEADLESS-1'
+ipc.hide()
+assertEqual(dp3.opened, false, 'bluetooth IPC hide dismisses the open panel on another monitor')
+
+focusedScreen = 'DP-3'
+ipc.toggle()
+assertEqual(dp3.opened, true, 'bluetooth IPC toggle opens the focused monitor when closed')
+assertEqual(headless.opened, false, 'bluetooth IPC toggle leaves the unfocused first monitor closed')
+
+focusedScreen = 'HEADLESS-1'
+ipc.toggle()
+assertEqual(dp3.opened, false, 'bluetooth IPC toggle closes the open panel even after focus moves')
+
+// Standalone fallback when bar.shell is unavailable still acts on root directly.
+const standalone = makePanel('eDP-1')
+const standaloneIpc = bindIpc(standalone)
+standaloneIpc.open()
+assertEqual(standalone.opened, true, 'bluetooth IPC open falls back to root without bar.shell')
+standaloneIpc.close()
+assertEqual(standalone.opened, false, 'bluetooth IPC close falls back to root without bar.shell')
+standaloneIpc.toggle()
+assertEqual(standalone.opened, true, 'bluetooth IPC toggle falls back to root without bar.shell')
+JS
